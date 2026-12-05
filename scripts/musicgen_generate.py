@@ -16,6 +16,7 @@ def parse_args():
     p.add_argument('--bpm',      type=int, default=120, help='Beats per minute')
     p.add_argument('--duration', type=int, default=30,  help='Duration in seconds')
     p.add_argument('--output',   required=True,         help='Output .mp3 path')
+    p.add_argument('--prompt',   default='',            help='Free music description (overrides the mood preset)')
     return p.parse_args()
 
 
@@ -33,7 +34,7 @@ MOOD_PROMPTS = {
 }
 
 
-def generate(mood: str, bpm: int, duration: int, output_path: str):
+def generate(mood: str, bpm: int, duration: int, output_path: str, custom: str = ''):
     try:
         import torch
         from audiocraft.models import MusicGen
@@ -43,8 +44,8 @@ def generate(mood: str, bpm: int, duration: int, output_path: str):
         print('[MusicGen] Install with: pip install audiocraft torch torchaudio', file=sys.stderr)
         sys.exit(1)
 
-    prompt = MOOD_PROMPTS.get(mood, f'{mood} music, {bpm} BPM')
-    prompt = f'{prompt}, {bpm} BPM, high quality'
+    prompt = custom.strip()[:400] if custom.strip() else MOOD_PROMPTS.get(mood, f'{mood} music, {bpm} BPM')
+    prompt = f"{prompt}{'' if 'bpm' in prompt.lower() else f', {bpm} BPM'}, high quality"
 
     print(f'[MusicGen] Prompt: {prompt}', file=sys.stderr)
     print(f'[MusicGen] Duration: {duration}s', file=sys.stderr)
@@ -88,4 +89,4 @@ def generate(mood: str, bpm: int, duration: int, output_path: str):
 if __name__ == '__main__':
     args = parse_args()
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-    generate(args.mood, args.bpm, args.duration, args.output)
+    generate(args.mood, args.bpm, args.duration, args.output, args.prompt)

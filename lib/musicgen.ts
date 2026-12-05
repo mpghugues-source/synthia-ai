@@ -16,11 +16,24 @@ export interface MusicGenOptions {
   duration?: number;
   outputDir: string;
   jobId: string;
+  /** Free description written by the AI from a voice-over, text, picture or video (overrides the mood preset). */
+  prompt?: string;
 }
 
+/**
+ * One MusicGen at a time: each run takes ~2.6 GB of RAM on CPU, and two at once pushed the 11 GB server into the
+ * OOM killer (2026-12-05). Later requests wait their turn.
+ */
+let musicQueue: Promise<unknown> = Promise.resolve();
 export function generateMusic(opts: MusicGenOptions): Promise<string> {
+  const run = musicQueue.then(() => generateMusicNow(opts));
+  musicQueue = run.catch(() => undefined);
+  return run;
+}
+
+function generateMusicNow(opts: MusicGenOptions): Promise<string> {
   return new Promise((resolve, reject) => {
-    const { mood, bpm = 120, duration = 30, outputDir, jobId } = opts;
+    const { mood, bpm = 120, duration = 30, outputDir, jobId, prompt } = opts;
     const outputPath = path.join(outputDir, `music_${jobId}.mp3`);
 
     fs.mkdirSync(outputDir, { recursive: true });
@@ -32,6 +45,7 @@ export function generateMusic(opts: MusicGenOptions): Promise<string> {
       '--bpm', String(bpm),
       '--duration', String(duration),
       '--output', outputPath,
+      ...(prompt ? ['--prompt', prompt.slice(0, 400)] : []),
     ]);
 
     let stderr = '';
