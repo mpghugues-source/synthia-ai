@@ -116,21 +116,21 @@ async function synthesizeWithElevenLabs(opts: {
 // ─── XTTS synthesis (fallback) ────────────────────────────────────────────────
 
 async function synthesizeWithXTTS(opts: {
-  text: string; language: string; outputPath: string; outputDir: string; jobId: string;
+  text: string; language: string; outputPath: string; outputDir: string; jobId: string; speakerWavPath?: string;
 }): Promise<{ outputPath: string; duration: number }> {
-  const { text, language, outputPath, outputDir, jobId } = opts;
+  const { text, language, outputPath, outputDir, jobId, speakerWavPath } = opts;
   const chunks = splitIntoChunks(text, XTTS_CHUNK_SIZE);
   console.log(`[tts-xtts] ${chunks.length} chunk(s) for ${text.length} chars`);
 
   const rawPath = outputPath.replace(/\.wav$/, '_raw.wav');
 
   if (chunks.length === 1) {
-    await synthesizeAndSave({ text: chunks[0], language }, rawPath);
+    await synthesizeAndSave({ text: chunks[0], language, speakerWavPath }, rawPath);
   } else {
     const chunkPaths: string[] = [];
     for (let i = 0; i < chunks.length; i++) {
       const cp = path.join(outputDir, `voice_${jobId}_xtts${i}.wav`);
-      await synthesizeAndSave({ text: chunks[i], language }, cp);
+      await synthesizeAndSave({ text: chunks[i], language, speakerWavPath }, cp);
       await stripChunkSilence(cp);  // trim dead air from each chunk edge
       chunkPaths.push(cp);
       console.log(`[tts-xtts] chunk ${i + 1}/${chunks.length} done`);
@@ -157,8 +157,16 @@ export async function synthesizeLongText(opts: {
   jobId: string;
   /** If true, throw on ElevenLabs failure instead of falling back to XTTS */
   noFallback?: boolean;
+  /** The creator's own voice: a WAV sample cloned by XTTS (ElevenLabs is skipped). */
+  speakerWavPath?: string;
 }): Promise<{ outputPath: string; duration: number; engine: 'elevenlabs' | 'xtts' }> {
-  const { text, voiceId = 'TX3LPaxmHKxFdv7VOQHJ', language = 'fr', outputPath, outputDir, jobId, noFallback = false } = opts;
+  const { text, voiceId = 'TX3LPaxmHKxFdv7VOQHJ', language = 'fr', outputPath, outputDir, jobId, noFallback = false, speakerWavPath } = opts;
+
+  if (speakerWavPath) {
+    const xttsPath = outputPath.replace(/\.(mp3|wav)$/, '.wav');
+    const result = await synthesizeWithXTTS({ text, language, outputPath: xttsPath, outputDir, jobId, speakerWavPath });
+    return { ...result, outputPath: xttsPath, engine: 'xtts' };
+  }
 
   // Try ElevenLabs first if key is present
   if (process.env.ELEVENLABS_API_KEY) {

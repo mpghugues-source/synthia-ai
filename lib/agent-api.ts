@@ -1,8 +1,9 @@
 import type { SessionUser } from './session';
-import { listProjects, getProject, updateProject, getBrandKit, type Project } from './projects';
+import { listProjects, getProject, updateProject, getBrandKit, hasQuota, type Project } from './projects';
 import { publishProject, sanitizePlatforms, sanitizeOptions, connectedPlatforms } from './publish';
 import { importFromUrl } from './media-import';
 import { startGeneration } from './ai/video-jobs';
+import { CAMERA_EFFECTS, startCameraEffect, ownReadyVideo, type CameraEffect } from './camera-effects';
 import { listConnections, textEngineFor, VIDEO_PROVIDERS, PROVIDERS, type Provider } from './ai/providers';
 import { viralTool, withTextEngine, LANG_NAMES, type ViralTool } from './groq';
 import { APP_URL } from './social/accounts';
@@ -41,8 +42,10 @@ export async function agentAccounts(u: SessionUser) {
   const [social, ai] = await Promise.all([connectedPlatforms(u.id), listConnections(u.id)]);
   return {
     social, // which networks can be published to
-    ai: ai.map((c) => ({ provider: c.provider, textModel: c.textModel, videoModel: c.videoModel })),
-    videoProviders: ai.filter((c) => VIDEO_PROVIDERS.includes(c.provider) && c.videoModel).map((c) => c.provider),
+    // several keys per provider are possible: engine "openai" = default key (with failover), "openai:<id>" = that key first
+    ai: ai.map((c) => ({ id: c.id, provider: c.provider, name: c.label, isDefault: c.isDefault, engine: `${c.provider}:${c.id}`,
+      textModel: c.textModel, videoModel: c.videoModel })),
+    videoProviders: [...new Set(ai.filter((c) => VIDEO_PROVIDERS.includes(c.provider) && c.videoModel).map((c) => c.provider))],
     connectMoreAt: `${APP_URL}/fr/dashboard/integrations`,
   };
 }
@@ -62,7 +65,8 @@ export async function agentImportUrl(u: SessionUser, a: { url?: unknown; title?:
   }
 }
 
-export async function agentGenerate(u: SessionUser, a: { provider?: unknown; prompt?: unknown; aspect?: unknown; duration?: unknown; model?: unknown; title?: unknown }) {
+export async function agentGenerate(u: SessionUser, a: { provider?: unknown; prompt?: unknown; aspect?: unknown; duration?: unknown; model?: unknown; title?: unknown; connectionId?: unknown },
+  imageDataUri?: string) {
   if (!rateLimit(`gen:${u.id}`, 20, 60 * 60_000)) throw new AgentError('rate_limited', 'Too many generations, retry later', 429);
   const provider = a.provider as Provider;
   if (!PROVIDERS.includes(provider) || !VIDEO_PROVIDERS.includes(provider)) throw new AgentError('bad_request', `provider must be one of ${VIDEO_PROVIDERS.join(', ')}`);
@@ -71,14 +75,29 @@ export async function agentGenerate(u: SessionUser, a: { provider?: unknown; pro
   const duration = Math.min(30, Math.max(3, Number(a.duration) || 5));
   try {
     const id = await startGeneration(u.id, provider, { prompt: a.prompt.trim(), aspect, duration,
-      model: typeof a.model === 'string' ? a.model : undefined, title: typeof a.title === 'string' ? a.title : undefined });
+      model: typeof a.model === 'string' ? a.model : undefined, title: typeof a.title === 'string' ? a.title : undefined, imageDataUri,
+      connectionId: Number.isInteger(Number(a.connectionId)) && Number(a.connectionId) > 0 ? Number(a.connectionId) : undefined });
     return { id, status: 'rendering', note: 'The AI is generating the video (usually 1 to 10 minutes); poll get_video.' };
   } catch (e) {
     const m = (e as Error).message;
     if (m === 'not_connected') throw new AgentError(m, `Connect your ${provider} API key first: ${APP_URL}/fr/dashboard/integrations`, 409);
-    if (m === 'invalid_key') throw new AgentError(m, `The ${provider} key was refused; reconnect it in Synthia`, 409);
+    if (m === 'invalid_key') throw new AgentError(m, `Every ${provider} key was refused; add a valid key in Synthia`, 409);
+    if (m === 'image_needs_replicate') throw new AgentError(m, 'Image → video: use Replicate (for example the Kling model kwaivgi/kling-v2.1)', 400);
+    if (m === 'model_without_image_input') throw new AgentError(m, 'This model does not accept a starting image; pick an image-to-video model (for example kwaivgi/kling-v2.1)', 400);
     throw new AgentError('provider_error', m.slice(0, 300), 502);
   }
+}
+
+export async function agentCameraEffect(u: SessionUser, a: { videoId?: unknown; effect?: unknown; aspect?: unknown; strength?: unknown; title?: unknown }) {
+  if (!rateLimit(`camera:${u.id}`, 20, 60 * 60_000)) throw new AgentError('rate_limited', 'Too many renders, retry later', 429);
+  if (!CAMERA_EFFECTS.includes(a.effect as CameraEffect)) throw new AgentError('bad_request', `effect must be one of ${CAMERA_EFFECTS.join(', ')}`);
+  const src = await ownReadyVideo(u.id, a.videoId);
+  if (!src) throw new AgentError('not_found', 'videoId must be one of your ready videos', 404);
+  if (!(await hasQuota(u.id))) throw new AgentError('quota_exceeded', `Monthly video quota reached (${APP_URL}/fr/dashboard/account)`, 402);
+  const aspect = a.aspect === '16:9' || a.aspect === '1:1' ? a.aspect : '9:16';
+  const id = await startCameraEffect(u.id, { sourceProject: src }, { effect: a.effect as CameraEffect, aspect,
+    duration: src.duration ?? 6, strength: Math.min(2, Math.max(0.5, Number(a.strength) || 1)), title: typeof a.title === 'string' ? a.title : null });
+  return { id, status: 'rendering', note: 'Rendering the camera move (about as long as the video); poll get_video.' };
 }
 
 export async function agentPublish(u: SessionUser, a: {

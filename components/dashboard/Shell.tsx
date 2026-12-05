@@ -15,6 +15,10 @@ export interface MeData {
 
 const NAV = [
   { href: '', icon: '✨', fr: 'Studio', en: 'Studio' },
+  { href: '/editor', icon: '🎬', fr: 'Montage', en: 'Video editor' },
+  { href: '/voiceover', icon: '🎤', fr: 'Voix off virale', en: 'Viral voice-over' },
+  { href: '/music', icon: '🎵', fr: 'Musique IA', en: 'AI music' },
+  { href: '/motion', icon: '🎥', fr: 'Effets caméra', en: 'Camera moves' },
   { href: '/viral', icon: '🚀', fr: 'Viral Lab', en: 'Viral Lab' },
   { href: '/library', icon: '🎞️', fr: 'Bibliothèque', en: 'Library' },
   { href: '/calendar', icon: '🗓️', fr: 'Calendrier', en: 'Calendar' },
@@ -123,7 +127,7 @@ export default function Shell({ lang, children }: { lang: Lang; children: React.
   return (
     <div className="min-h-screen bg-[#0B0B16] text-slate-200 lg:flex">
       {/* Sidebar (desktop) */}
-      <aside className="hidden lg:flex lg:flex-col w-64 shrink-0 h-screen sticky top-0 border-r border-[#1F1F38] bg-[#0F0F1D] p-4">
+      <aside className="hidden lg:flex lg:flex-col w-64 shrink-0 h-screen sticky top-0 overflow-y-auto overscroll-contain border-r border-[#1F1F38] bg-[#0F0F1D] p-4">
         <a href={`/${lang}`} className="flex items-center gap-2 px-2 py-2 mb-6">
           <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-violet-500 to-pink-500 flex items-center justify-center text-white font-black shadow-lg shadow-violet-900/40">S</span>
           <span className="font-bold text-lg text-white tracking-tight">Synthia <span className="text-gradient">AI</span></span>

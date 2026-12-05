@@ -1,7 +1,7 @@
 import type { RowDataPacket, ResultSetHeader } from 'mysql2';
 import pool from './db';
 
-export type ProjectMode = 'ai' | 'manual' | 'narration' | 'import' | 'generated';
+export type ProjectMode = 'ai' | 'manual' | 'narration' | 'import' | 'generated' | 'voiceover' | 'montage';
 export type ProjectStatus = 'draft' | 'rendering' | 'ready' | 'failed';
 export type PublishStatus = 'none' | 'scheduled' | 'publishing' | 'published' | 'failed';
 

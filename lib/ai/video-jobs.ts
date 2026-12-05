@@ -4,7 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import pool from '../db';
 import { createProject, updateProject } from '../projects';
 import { safeDownload, registerVideo, incomingPath } from '../media-import';
-import { getConnection, startVideo, pollVideo, markUsed, VIDEO_PROVIDERS, type Provider, type VideoRequest } from './providers';
+import { getConnection, startVideo, pollVideo, withFailover, VIDEO_PROVIDERS, type Provider, type VideoRequest } from './providers';
 
 /**
  * AI video generation with the user's own key (Kling, Veo, Replicate…). The generation becomes a project:
@@ -18,23 +18,25 @@ const MAX_AGE_MS = 60 * 60_000;                  // give up after 1 hour
 const active = new Set<number>();
 
 interface GenRow extends RowDataPacket {
-  id: number; user_id: number; project_id: string; provider: Provider; external_id: string | null; created_at: Date;
+  id: number; user_id: number; project_id: string; provider: Provider; connection_id: number | null; external_id: string | null; created_at: Date;
 }
 
-export async function startGeneration(userId: number, provider: Provider, req: VideoRequest & { title?: string }): Promise<string> {
+/**
+ * `connectionId` picks one of the user's keys for this provider; when it (or the default key) is refused,
+ * out of credit or rate-limited, the next key of the same provider is used ("multi-API").
+ */
+export async function startGeneration(userId: number, provider: Provider,
+  req: VideoRequest & { title?: string; connectionId?: number }): Promise<string> {
   if (!VIDEO_PROVIDERS.includes(provider)) throw new Error('not_a_video_provider');
-  const c = await getConnection(userId, provider);
-  if (!c) throw new Error('not_connected');
-  const { externalId, model } = await startVideo(c, req);
-  markUsed(userId, provider);
+  const { value: { externalId, model }, connection: c } = await withFailover(userId, provider, req.connectionId, (k) => startVideo(k, req));
   const projectId = uuidv4();
   await createProject({ id: projectId, userId, mode: 'generated', title: (req.title || req.prompt).slice(0, 120),
     script: req.prompt, resolution: req.aspect === '16:9' ? '1920x1080' : req.aspect === '1:1' ? '1080x1080' : '1080x1920',
     duration: req.duration, source: `${provider}:${model}`.slice(0, 40) });
   await updateProject(projectId, { status: 'rendering' });
   const [res] = await pool.query<ResultSetHeader>(
-    'INSERT INTO ai_generations (user_id, project_id, provider, model, external_id, prompt, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    [userId, projectId, provider, model, externalId, req.prompt.slice(0, 10000), 'running']);
+    'INSERT INTO ai_generations (user_id, project_id, provider, connection_id, model, external_id, prompt, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    [userId, projectId, provider, c.id, model, externalId, req.prompt.slice(0, 10000), 'running']);
   follow(res.insertId);
   return projectId;
 }
@@ -54,7 +56,8 @@ function follow(id: number): void {
         const g = rows[0];
         if (!g) return;
         if (Date.now() - new Date(g.created_at).getTime() > MAX_AGE_MS) return finish(id, g.project_id, 'failed', 'timeout (1 h)');
-        const c = await getConnection(g.user_id, g.provider);
+        // the task belongs to the key that started it; older generations (before multi-API) use the default key
+        const c = g.connection_id ? await getConnection(g.user_id, g.connection_id) : await getConnection(g.user_id, g.provider);
         if (!c || !g.external_id) return finish(id, g.project_id, 'failed', 'AI connection removed');
         const r = await pollVideo(c, g.external_id).catch(() => ({ state: 'running' as const }));
         if (r.state === 'failed') return finish(id, g.project_id, 'failed', r.error);

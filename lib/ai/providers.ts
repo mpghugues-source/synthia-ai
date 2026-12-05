@@ -1,8 +1,10 @@
 import axios, { type AxiosError } from 'axios';
-import type { RowDataPacket } from 'mysql2';
+import { createHash } from 'crypto';
+import type { RowDataPacket, ResultSetHeader } from 'mysql2';
 import pool from '../db';
 import { encrypt, decrypt } from '../social/accounts';
 import type { JsonEngine } from '../groq';
+import { checkCustomBaseUrl, customAgent } from './custom';
 
 /**
  * Connections to other AIs with the user's OWN API key ("bring your own key"): Synthia calls the provider
@@ -11,7 +13,12 @@ import type { JsonEngine } from '../groq';
  *  - Text (scripts, Viral Lab, titles): Claude (Anthropic), ChatGPT (OpenAI), Gemini (Google), Mistral, DeepSeek,
  *    Grok (xAI), Groq, and OpenRouter (one key, hundreds of models from every lab)
  *  - Video generation: Kling AI, Google Veo (Gemini API), Replicate (Kling, Veo, Hailuo, Luma, Wan, Seedance…)
+ *  - Any other AI with an OpenAI-compatible API (Agnes, Together, Fireworks, a self-hosted model…): provider
+ *    'custom', with the user's base URL (public https only, checked against SSRF at every connection)
  *  - Every other AI: through the MCP server (/api/mcp) or by importing the video it made
+ *
+ * "Multi-API": a user may add several keys per provider (up to MAX_KEYS_PER_PROVIDER), name them, pick the
+ * default one; when a key is refused, out of credit or rate-limited, the next key is tried automatically.
  *
  * Sources checked 2026-11-19: Kling API docs (api-singapore.klingai.com, Bearer API key, POST /text-to-video/<model>,
  * GET /tasks?task_ids=), Gemini API Veo docs (predictLongRunning + operation polling). OpenAI's Sora/Videos API was
@@ -19,9 +26,16 @@ import type { JsonEngine } from '../groq';
  */
 
 export type Provider = 'anthropic' | 'openai' | 'gemini' | 'mistral' | 'deepseek' | 'xai' | 'groq' | 'openrouter'
-  | 'kling' | 'replicate';
-export const PROVIDERS: Provider[] = ['anthropic', 'openai', 'gemini', 'mistral', 'deepseek', 'xai', 'groq', 'openrouter', 'kling', 'replicate'];
-export const TEXT_PROVIDERS: Provider[] = ['anthropic', 'openai', 'gemini', 'mistral', 'deepseek', 'xai', 'groq', 'openrouter'];
+  | 'kling' | 'replicate' | 'custom' | 'elevenlabs';
+export const PROVIDERS: Provider[] = ['anthropic', 'openai', 'gemini', 'mistral', 'deepseek', 'xai', 'groq', 'openrouter', 'kling', 'replicate', 'custom', 'elevenlabs'];
+/** Voice-over (text-to-speech) with the user's own keys: ElevenLabs (their voices and clones), OpenAI TTS (ChatGPT key). */
+export const VOICE_PROVIDERS: Provider[] = ['elevenlabs', 'openai'];
+export interface VoiceInfo { id: string; name: string }
+export const OPENAI_VOICES: VoiceInfo[] = ['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse']
+  .map((v) => ({ id: v, name: v[0].toUpperCase() + v.slice(1) }));
+const ELEVEN_PREMADE: VoiceInfo[] = [['TX3LPaxmHKxFdv7VOQHJ', 'Liam'], ['21m00Tcm4TlvDq8ikWAM', 'Rachel'], ['pNInz6obpgDQGcFmaJgB', 'Adam'],
+  ['EXAVITQu4vr4xnSDxMaL', 'Bella'], ['TxGEqnHWrfWFTfGW9XjX', 'Josh'], ['ErXwobaYiN019PkySvjV', 'Antoni']].map(([id, name]) => ({ id, name }));
+export const TEXT_PROVIDERS: Provider[] = ['anthropic', 'openai', 'gemini', 'mistral', 'deepseek', 'xai', 'groq', 'openrouter', 'custom'];
 export const VIDEO_PROVIDERS: Provider[] = ['kling', 'gemini', 'replicate'];
 
 /** Providers speaking the OpenAI chat-completions protocol (models list at GET {base}/models). */
@@ -47,25 +61,49 @@ const GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
 export const KLING_MODELS = ['kling-4.0', 'kling-2.5-turbo'];
 
 export interface Connection {
-  provider: Provider; key: string; textModel: string | null; videoModel: string | null; models: string[];
+  id: number; provider: Provider; label: string | null; baseUrl: string | null; key: string;
+  textModel: string | null; videoModel: string | null; models: string[];
 }
 export interface PublicConnection {
-  provider: Provider; keyHint: string | null; textModel: string | null; videoModel: string | null;
-  textModels: string[]; videoModels: string[]; connectedAt: string; lastUsedAt: string | null;
+  id: number; provider: Provider; label: string | null; baseUrl: string | null; keyHint: string | null; isDefault: boolean;
+  textModel: string | null; videoModel: string | null; textModels: string[]; videoModels: string[]; voices: VoiceInfo[];
+  connectedAt: string; lastUsedAt: string | null; lastError: string | null; failedAt: string | null;
 }
 
 interface Row extends RowDataPacket {
-  provider: Provider; key_enc: string; key_hint: string | null; text_model: string | null; video_model: string | null;
-  models_json: string | null; created_at: Date; last_used_at: Date | null;
+  id: number; provider: Provider; label: string | null; base_url: string | null; key_enc: string; key_hint: string | null;
+  key_fp: string | null; is_default: number; text_model: string | null; video_model: string | null; models_json: string | null;
+  created_at: Date; last_used_at: Date | null; last_error: string | null; failed_at: Date | null;
 }
 
 const parse = (s: string | null): string[] => { try { return s ? JSON.parse(s) : []; } catch { return []; } };
 
 // ── Model discovery (each provider's own list, so new models appear without a code change) ──────────────
 
-interface Discovered { text: string[]; video: string[] }
+interface Discovered { text: string[]; video: string[]; voices?: VoiceInfo[] }
 
-async function discover(provider: Provider, key: string): Promise<Discovered> {
+async function discover(provider: Provider, key: string, baseUrl?: string | null): Promise<Discovered> {
+  if (provider === 'elevenlabs') {
+    // the voices of the account (premade + the user's own clones); a bad key → 401
+    const r = await axios.get('https://api.elevenlabs.io/v1/voices', { headers: { 'xi-api-key': key }, timeout: 15_000, validateStatus: () => true });
+    // a restricted key without "voices_read" is still valid for speech: keep it with the premade voices
+    if (r.status === 401 && r.data?.detail?.status === 'missing_permissions') return { text: [], video: [], voices: ELEVEN_PREMADE };
+    if (r.status >= 400) throw Object.assign(new Error('invalid_key'), { status: r.status === 401 || r.status === 403 ? 401 : r.status });
+    const voices: VoiceInfo[] = (r.data?.voices ?? []).map((v: { voice_id: string; name?: string; category?: string }) =>
+      ({ id: String(v.voice_id), name: `${v.name ?? v.voice_id}${v.category === 'cloned' ? ' ★' : ''}`.slice(0, 80) }));
+    return { text: [], video: [], voices: voices.slice(0, 200) };
+  }
+  if (provider === 'custom') {
+    // Many OpenAI-compatible APIs list their models; some don't (404): the user then types the model name.
+    const r = await axios.get(`${baseUrl}/models`, { headers: { Authorization: `Bearer ${key}` }, timeout: 15_000,
+      httpsAgent: customAgent, maxRedirects: 0, validateStatus: () => true });
+    if (r.status === 401 || r.status === 403) throw Object.assign(new Error('invalid_key'), { status: 401 });
+    if (r.status >= 500) throw new Error('provider_unreachable');
+    const ids: string[] = r.status < 300 && Array.isArray(r.data?.data)
+      ? r.data.data.map((m: { id?: unknown }) => m.id).filter((x: unknown): x is string => typeof x === 'string' && x.length <= 120)
+      : [];
+    return { text: ids.filter((id) => !/(embed|whisper|tts|moderation|rerank)/i.test(id)), video: [] };
+  }
   if (provider === 'anthropic') {
     const r = await axios.get('https://api.anthropic.com/v1/models', {
       params: { limit: 100 }, headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' }, timeout: 15_000 });
@@ -121,70 +159,207 @@ function pickText(provider: Provider, list: string[]): string | null {
   return list[0] ?? null;
 }
 
-// ── Storage ──────────────────────────────────────────────────────────────────
+// ── Storage (several keys per provider: "multi-API") ─────────────────────────
 
-/** Check the key with the provider, then store it encrypted. Throws 'invalid_key' when rejected. */
-export async function saveConnection(userId: number, provider: Provider, key: string): Promise<PublicConnection> {
+/** At most this many keys per provider and per user. */
+export const MAX_KEYS_PER_PROVIDER = 10;
+
+const fingerprint = (key: string) => createHash('sha256').update(key).digest('hex');
+const cleanLabel = (s: unknown): string | null =>
+  typeof s === 'string' && s.trim() ? s.replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 60) : null;
+
+/** Default key first, then the oldest: the order in which keys are tried. */
+const ORDER = 'ORDER BY is_default DESC, id ASC';
+
+function toPublic(r: Row): PublicConnection {
+  const m = JSON.parse(r.models_json ?? '{}') as { text?: string[]; video?: string[]; voices?: VoiceInfo[] };
+  return {
+    id: r.id, provider: r.provider, label: r.label, baseUrl: r.base_url, keyHint: r.key_hint, isDefault: Boolean(r.is_default),
+    textModel: r.text_model, videoModel: r.video_model, textModels: m.text ?? [], videoModels: m.video ?? [],
+    voices: r.provider === 'openai' ? OPENAI_VOICES : m.voices ?? [],
+    connectedAt: new Date(r.created_at).toISOString(), lastUsedAt: r.last_used_at ? new Date(r.last_used_at).toISOString() : null,
+    lastError: r.last_error, failedAt: r.failed_at ? new Date(r.failed_at).toISOString() : null,
+  };
+}
+function toConnection(r: Row): Connection {
+  const m = JSON.parse(r.models_json ?? '{}') as { text?: string[]; video?: string[] };
+  return { id: r.id, provider: r.provider, label: r.label, baseUrl: r.base_url, key: decrypt(r.key_enc), textModel: r.text_model, videoModel: r.video_model,
+    models: [...(m.text ?? []), ...(m.video ?? [])] };
+}
+
+/** Make sure exactly one key of the provider is the default (the first one left, if the default was removed). */
+async function ensureDefault(userId: number, provider: Provider): Promise<void> {
+  const [rows] = await pool.query<Row[]>(`SELECT id, is_default FROM ai_connections WHERE user_id = ? AND provider = ? ${ORDER}`, [userId, provider]);
+  if (!rows.length) return;
+  const keep = rows[0].id;
+  if (rows.filter((r) => r.is_default).length === 1 && rows[0].is_default) return;
+  await pool.query('UPDATE ai_connections SET is_default = (id = ?) WHERE user_id = ? AND provider = ?', [keep, userId, provider]);
+}
+
+/**
+ * Check the key with the provider, then store it encrypted as a NEW key of that provider (the same key added again
+ * only refreshes its models and name). Throws 'invalid_key', 'provider_unreachable' or 'too_many_keys'.
+ */
+export interface SaveOptions { label?: unknown; baseUrl?: unknown; model?: unknown }
+
+export async function saveConnection(userId: number, provider: Provider, key: string, opts: SaveOptions = {}): Promise<PublicConnection> {
   const clean = key.trim();
-  if (clean.length < 16 || clean.length > 400 || /\s/.test(clean)) throw new Error('invalid_key');
+  const custom = provider === 'custom';
+  if (clean.length < (custom ? 8 : 16) || clean.length > 400 || /\s/.test(clean)) throw new Error('invalid_key');
+  // Custom API: a name and a public https base URL are required; the model may be typed when the API has no list.
+  const baseUrl = custom ? await checkCustomBaseUrl(opts.baseUrl) : null;
+  if (custom && !cleanLabel(opts.label)) throw new Error('label_required');
+  const typedModel = typeof opts.model === 'string' && /^[\w./:@-]{1,120}$/.test(opts.model.trim()) ? opts.model.trim() : null;
+  const [existing] = await pool.query<Row[]>('SELECT * FROM ai_connections WHERE user_id = ? AND provider = ?', [userId, provider]);
+  const fp = fingerprint(custom ? `${baseUrl} ${clean}` : clean);
+  const same = existing.find((r) => (r.key_fp ?? (() => {
+    try { const k = decrypt(r.key_enc); return fingerprint(custom ? `${r.base_url} ${k}` : k); } catch { return ''; }
+  })()) === fp);
+  if (!same && existing.length >= MAX_KEYS_PER_PROVIDER) throw new Error('too_many_keys');
   let found: Discovered;
   try {
-    found = await discover(provider, clean);
+    found = await discover(provider, clean, baseUrl);
   } catch (e) {
+    const m = (e as Error).message;
+    if (m === 'forbidden_host') throw new Error('forbidden_host');
     const st = (e as AxiosError).response?.status ?? (e as { status?: number }).status;
     if (st === 400 || st === 401 || st === 403) throw new Error('invalid_key');
     throw new Error('provider_unreachable');
   }
-  const textModel = pickText(provider, found.text);
+  if (custom) {
+    if (typedModel && !found.text.includes(typedModel)) found.text.unshift(typedModel);
+    if (!found.text.length) throw new Error('model_required');
+  }
+  const textModel = custom && typedModel ? typedModel : pickText(provider, found.text);
   const videoModel = found.video[0] ?? null;
-  const models = { text: found.text.slice(0, 80), video: found.video.slice(0, 20) };
-  await pool.query(
-    `INSERT INTO ai_connections (user_id, provider, key_enc, key_hint, text_model, video_model, models_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON DUPLICATE KEY UPDATE key_enc = VALUES(key_enc), key_hint = VALUES(key_hint), text_model = VALUES(text_model),
-       video_model = VALUES(video_model), models_json = VALUES(models_json)`,
-    [userId, provider, encrypt(clean), clean.slice(-4), textModel, videoModel, JSON.stringify(models)]);
-  return (await listConnections(userId)).find((c) => c.provider === provider)!;
+  const models = JSON.stringify({ text: found.text.slice(0, 80), video: found.video.slice(0, 20), voices: found.voices ?? [] });
+  const name = cleanLabel(opts.label);
+  let id: number;
+  if (same) {
+    id = same.id;
+    const keepText = same.text_model && found.text.includes(same.text_model) ? same.text_model : textModel;
+    const keepVideo = same.video_model && (found.video.includes(same.video_model) || provider === 'replicate') ? same.video_model : videoModel;
+    await pool.query(
+      `UPDATE ai_connections SET key_enc = ?, key_fp = ?, models_json = ?, label = COALESCE(?, label), last_error = NULL, failed_at = NULL,
+         text_model = ?, video_model = ? WHERE id = ?`,
+      [encrypt(clean), fp, models, name, keepText, keepVideo, id]);
+  } else {
+    const [res] = await pool.query<ResultSetHeader>(
+      `INSERT INTO ai_connections (user_id, provider, label, base_url, key_enc, key_hint, key_fp, is_default, text_model, video_model, models_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [userId, provider, name, baseUrl, encrypt(clean), clean.slice(-4), fp, existing.length ? 0 : 1, textModel, videoModel, models]);
+    id = res.insertId;
+  }
+  await ensureDefault(userId, provider);
+  return (await listConnections(userId)).find((c) => c.id === id)!;
 }
 
-export async function setModels(userId: number, provider: Provider, textModel?: string, videoModel?: string): Promise<void> {
-  const [rows] = await pool.query<Row[]>('SELECT * FROM ai_connections WHERE user_id = ? AND provider = ?', [userId, provider]);
-  const r = rows[0];
+async function ownRow(userId: number, ref: ConnectionRef): Promise<Row | null> {
+  const [rows] = typeof ref === 'number'
+    ? await pool.query<Row[]>('SELECT * FROM ai_connections WHERE user_id = ? AND id = ?', [userId, ref])
+    : await pool.query<Row[]>(`SELECT * FROM ai_connections WHERE user_id = ? AND provider = ? ${ORDER} LIMIT 1`, [userId, ref]);
+  return rows[0] ?? null;
+}
+
+/** A key is designated by its id, or by its provider (= the provider's default key). */
+export type ConnectionRef = number | Provider;
+
+export async function setModels(userId: number, ref: ConnectionRef, textModel?: string, videoModel?: string): Promise<void> {
+  const r = await ownRow(userId, ref);
   if (!r) throw new Error('not_connected');
   const m = JSON.parse(r.models_json ?? '{}') as { text?: string[]; video?: string[] };
-  const t = textModel && m.text?.includes(textModel) ? textModel : r.text_model;
-  const v = videoModel && (m.video?.includes(videoModel) || (provider === 'replicate' && isReplicateSlug(videoModel)))
+  const t = textModel && (m.text?.includes(textModel) || (r.provider === 'custom' && /^[\w./:@-]{1,120}$/.test(textModel)))
+    ? textModel : r.text_model;
+  const v = videoModel && (m.video?.includes(videoModel) || (r.provider === 'replicate' && isReplicateSlug(videoModel)))
     ? videoModel : r.video_model;
-  await pool.query('UPDATE ai_connections SET text_model = ?, video_model = ? WHERE user_id = ? AND provider = ?', [t, v, userId, provider]);
+  await pool.query('UPDATE ai_connections SET text_model = ?, video_model = ? WHERE id = ?', [t, v, r.id]);
+}
+
+/** Rename a key and/or make it the default key of its provider. */
+export async function updateConnection(userId: number, id: number, p: { label?: unknown; makeDefault?: boolean }): Promise<void> {
+  const r = await ownRow(userId, id);
+  if (!r) throw new Error('not_connected');
+  if (p.label !== undefined) await pool.query('UPDATE ai_connections SET label = ? WHERE id = ?', [cleanLabel(p.label), r.id]);
+  if (p.makeDefault) {
+    await pool.query('UPDATE ai_connections SET is_default = (id = ?) WHERE user_id = ? AND provider = ?', [r.id, userId, r.provider]);
+  }
 }
 
 export async function listConnections(userId: number): Promise<PublicConnection[]> {
-  const [rows] = await pool.query<Row[]>('SELECT * FROM ai_connections WHERE user_id = ?', [userId]);
-  return rows.map((r) => {
-    const m = JSON.parse(r.models_json ?? '{}') as { text?: string[]; video?: string[] };
-    return {
-      provider: r.provider, keyHint: r.key_hint, textModel: r.text_model, videoModel: r.video_model,
-      textModels: m.text ?? [], videoModels: m.video ?? [], connectedAt: new Date(r.created_at).toISOString(),
-      lastUsedAt: r.last_used_at ? new Date(r.last_used_at).toISOString() : null,
-    };
-  });
+  const [rows] = await pool.query<Row[]>(`SELECT * FROM ai_connections WHERE user_id = ? ORDER BY provider, is_default DESC, id ASC`, [userId]);
+  return rows.map(toPublic);
 }
 
-export async function getConnection(userId: number, provider: Provider): Promise<Connection | null> {
-  const [rows] = await pool.query<Row[]>('SELECT * FROM ai_connections WHERE user_id = ? AND provider = ? LIMIT 1', [userId, provider]);
-  const r = rows[0];
-  if (!r) return null;
-  const m = JSON.parse(r.models_json ?? '{}') as { text?: string[]; video?: string[] };
-  return { provider, key: decrypt(r.key_enc), textModel: r.text_model, videoModel: r.video_model,
-    models: [...(m.text ?? []), ...(m.video ?? [])] };
+/** The key to use for a provider: its default key (or a given key of the user). */
+export async function getConnection(userId: number, ref: ConnectionRef): Promise<Connection | null> {
+  const r = await ownRow(userId, ref);
+  return r ? toConnection(r) : null;
 }
 
-export async function deleteConnection(userId: number, provider: Provider): Promise<void> {
-  await pool.query('DELETE FROM ai_connections WHERE user_id = ? AND provider = ?', [userId, provider]);
+/** Every key of a provider, in the order they are tried: `first` (if given), then the default, then the others. */
+export async function getConnections(userId: number, provider: Provider, first?: number): Promise<Connection[]> {
+  const [rows] = await pool.query<Row[]>(`SELECT * FROM ai_connections WHERE user_id = ? AND provider = ? ${ORDER}`, [userId, provider]);
+  const sorted = first ? [...rows.filter((r) => r.id === first), ...rows.filter((r) => r.id !== first)] : rows;
+  const out: Connection[] = [];
+  for (const r of sorted) { try { out.push(toConnection(r)); } catch { /* undecryptable key: skip */ } }
+  return out;
 }
 
-const touch = (userId: number, provider: Provider) =>
-  void pool.query('UPDATE ai_connections SET last_used_at = NOW() WHERE user_id = ? AND provider = ?', [userId, provider]).catch(() => {});
+/** Remove one key (id) or every key of a provider. */
+export async function deleteConnection(userId: number, ref: ConnectionRef): Promise<void> {
+  if (typeof ref === 'number') {
+    const r = await ownRow(userId, ref);
+    if (!r) return;
+    await pool.query('DELETE FROM ai_connections WHERE id = ?', [r.id]);
+    await ensureDefault(userId, r.provider);
+  } else {
+    await pool.query('DELETE FROM ai_connections WHERE user_id = ? AND provider = ?', [userId, ref]);
+  }
+}
+
+const touch = (connectionId: number) =>
+  void pool.query('UPDATE ai_connections SET last_used_at = NOW(), last_error = NULL, failed_at = NULL WHERE id = ?', [connectionId]).catch(() => {});
+const markFailed = (connectionId: number, error: string) =>
+  void pool.query('UPDATE ai_connections SET last_error = ?, failed_at = NOW() WHERE id = ?', [error.slice(0, 200), connectionId]).catch(() => {});
+
+/**
+ * Errors after which the NEXT key of the same provider is tried: key refused, no credit, rate limit,
+ * provider overloaded or unreachable. A bad prompt (400) is not retried with another key.
+ */
+export function shouldFailover(e: unknown): boolean {
+  const msg = (e as Error)?.message ?? '';
+  if (msg === 'invalid_key') return true;
+  const st = (e as AxiosError)?.response?.status ?? Number(/\b(\d{3})\b/.exec(msg)?.[1] ?? 0);
+  if ([401, 402, 403, 408, 429, 500, 502, 503, 504, 529].includes(st)) return true;
+  if (/quota|credit|balance|insufficient|rate.?limit|overloaded/i.test(msg)) return true;
+  const code = (e as { code?: string })?.code;
+  return ['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED'].includes(code ?? '');
+}
+
+/**
+ * Run `fn` with each key of the provider in turn until one works ("multi-API" failover).
+ * The key that worked is marked used; the ones that failed keep their error for the Connections page.
+ */
+export async function withFailover<T>(userId: number, provider: Provider, first: number | undefined,
+  fn: (c: Connection) => Promise<T>): Promise<{ value: T; connection: Connection }> {
+  const conns = await getConnections(userId, provider, first);
+  if (!conns.length) throw new Error('not_connected');
+  let last: unknown;
+  for (const c of conns) {
+    try {
+      const value = await fn(c);
+      touch(c.id);
+      return { value, connection: c };
+    } catch (e) {
+      if ((e as { skip?: boolean }).skip) continue;
+      last = e;
+      const st = (e as AxiosError)?.response?.status;
+      markFailed(c.id, `${st ? `${st} ` : ''}${(e as Error)?.message ?? 'error'}`);
+      if (!shouldFailover(e)) throw e;
+    }
+  }
+  throw last ?? new Error('not_connected');
+}
 
 // ── Text: one JSON call, same contract as the Groq helpers ───────────────────
 
@@ -205,7 +380,7 @@ async function textJson(c: Connection, system: string, user: string, maxTokens: 
     }, { headers: { 'x-api-key': c.key, 'anthropic-version': '2023-06-01' }, timeout: 90_000 });
     return jsonFrom((r.data?.content ?? []).filter((b: { type: string }) => b.type === 'text').map((b: { text: string }) => b.text).join(''));
   }
-  const base = OAI_BASE[c.provider];
+  const base = c.provider === 'custom' ? c.baseUrl : OAI_BASE[c.provider];
   if (base) {
     const body: Record<string, unknown> = {
       model: c.textModel, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
@@ -214,10 +389,11 @@ async function textJson(c: Connection, system: string, user: string, maxTokens: 
     body[c.provider === 'openai' ? 'max_completion_tokens' : 'max_tokens'] = max;
     const headers: Record<string, string> = { Authorization: `Bearer ${c.key}` };
     if (c.provider === 'openrouter') { headers['HTTP-Referer'] = 'https://synthia.ikelyane.com'; headers['X-Title'] = 'Synthia AI'; }
-    let r = await axios.post(`${base}/chat/completions`, body, { headers, timeout: 90_000, validateStatus: () => true });
-    if (r.status === 400) {                     // some models refuse response_format: retry without it
+    const extra = c.provider === 'custom' ? { httpsAgent: customAgent, maxRedirects: 0, maxContentLength: 5_000_000 } : {};
+    let r = await axios.post(`${base}/chat/completions`, body, { headers, timeout: 90_000, validateStatus: () => true, ...extra });
+    if (r.status === 400 || r.status === 422) {  // some models refuse response_format: retry without it
       delete body.response_format;
-      r = await axios.post(`${base}/chat/completions`, body, { headers, timeout: 90_000, validateStatus: () => true });
+      r = await axios.post(`${base}/chat/completions`, body, { headers, timeout: 90_000, validateStatus: () => true, ...extra });
     }
     if (r.status >= 400) throw new Error(`${c.provider} ${r.status}`);
     return jsonFrom(r.data?.choices?.[0]?.message?.content ?? '{}');
@@ -238,16 +414,52 @@ async function textJson(c: Connection, system: string, user: string, maxTokens: 
  * Text engine for a request: null keeps Synthia's built-in model (Groq). Throws 'not_connected' when the user
  * picked an engine they have not connected.
  */
+/** Engine strings: "openai" (default key of the provider) or "openai:12" (key #12 first). */
+export function parseEngine(engine: unknown): { provider: Provider; id?: number } | null {
+  if (typeof engine !== 'string') return null;
+  const m = /^([a-z]+)(?::(\d{1,10}))?$/.exec(engine.trim());
+  if (!m || !TEXT_PROVIDERS.includes(m[1] as Provider)) return null;
+  return { provider: m[1] as Provider, id: m[2] ? Number(m[2]) : undefined };
+}
+
+/**
+ * Text engine for a request: null keeps Synthia's built-in model (Groq). Throws 'not_connected' when the user
+ * picked an engine they have not connected. With several keys, a refused / out-of-credit / rate-limited key
+ * hands over to the next one (for a custom API: only keys of the same API, since other APIs are other AIs).
+ */
 export async function textEngineFor(userId: number, engine: unknown): Promise<JsonEngine | null> {
-  if (typeof engine !== 'string' || !TEXT_PROVIDERS.includes(engine as Provider)) return null;
-  const c = await getConnection(userId, engine as Provider);
-  if (!c || !c.textModel) throw new Error('not_connected');
-  return async (system, user, maxTokens) => { touch(userId, c.provider); return textJson(c, system, user, maxTokens); };
+  const e = parseEngine(engine);
+  if (!e) return null;
+  if (e.provider === 'custom' && !e.id) throw new Error('not_connected');
+  const first = e.id ? await getConnection(userId, e.id) : await getConnection(userId, e.provider);
+  if (!first || first.provider !== e.provider || !first.textModel) throw new Error('not_connected');
+  return async (system, user, maxTokens) => {
+    const { value } = await withFailover(userId, e.provider, first.id, (c) => {
+      if (e.provider === 'custom' && c.baseUrl !== first.baseUrl) return Promise.reject(Object.assign(new Error('other_api'), { skip: true }));
+      return textJson(c.textModel ? c : { ...c, textModel: first.textModel }, system, user, maxTokens);
+    });
+    return value;
+  };
 }
 
 // ── Video generation ─────────────────────────────────────────────────────────
 
-export interface VideoRequest { prompt: string; aspect: '9:16' | '16:9' | '1:1'; duration: number; model?: string }
+export interface VideoRequest {
+  prompt: string; aspect: '9:16' | '16:9' | '1:1'; duration: number; model?: string;
+  /** Image → video: first frame as a data URI (JPEG, already downscaled). Replicate models only. */
+  imageDataUri?: string;
+}
+
+/** Image input names used by Replicate video models, most specific first. */
+const IMAGE_FIELDS = ['start_image', 'first_frame_image', 'image', 'input_image', 'image_url', 'first_frame', 'start_frame'];
+
+/** Read the model's input schema on Replicate and return the name of its starting-image field (null: text only). */
+async function replicateImageField(key: string, model: string): Promise<string | null> {
+  const r = await axios.get(`${REPLICATE}/models/${model}`, { headers: { Authorization: `Bearer ${key}` }, timeout: 20_000, validateStatus: () => true });
+  if (r.status === 401 || r.status === 403) throw new Error('invalid_key');
+  const props = r.data?.latest_version?.openapi_schema?.components?.schemas?.Input?.properties ?? {};
+  return IMAGE_FIELDS.find((f) => f in props) ?? null;
+}
 export type VideoPoll = { state: 'running' } | { state: 'failed'; error: string } | { state: 'done'; url: string; headers?: Record<string, string> };
 
 export function videoModelFor(c: Connection, asked?: string): string | null {
@@ -259,6 +471,7 @@ export function videoModelFor(c: Connection, asked?: string): string | null {
 export async function startVideo(c: Connection, req: VideoRequest): Promise<{ externalId: string; model: string }> {
   const model = videoModelFor(c, req.model);
   if (!model) throw new Error('no_video_model');
+  if (req.imageDataUri && c.provider !== 'replicate') throw new Error('image_needs_replicate');
   if (c.provider === 'kling') {
     const turbo = model === 'kling-2.5-turbo';
     const duration = turbo ? (req.duration > 7 ? 10 : 5) : Math.min(30, Math.max(3, Math.round(req.duration)));
@@ -283,6 +496,12 @@ export async function startVideo(c: Connection, req: VideoRequest): Promise<{ ex
   }
   if (c.provider === 'replicate') {
     const input: Record<string, unknown> = { prompt: req.prompt.slice(0, 4000), aspect_ratio: req.aspect };
+    if (req.imageDataUri) {
+      const field = await replicateImageField(c.key, model);
+      if (!field) throw new Error('model_without_image_input');
+      input[field] = req.imageDataUri;
+      delete input.aspect_ratio;                    // image models take the frame of the picture
+    }
     const r = await axios.post(`${REPLICATE}/models/${model}/predictions`, { input },
       { headers: { Authorization: `Bearer ${c.key}` }, timeout: 30_000, validateStatus: () => true });
     if (r.status === 401 || r.status === 403) throw new Error('invalid_key');

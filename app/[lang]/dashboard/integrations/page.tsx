@@ -5,7 +5,7 @@ import { useParams } from 'next/navigation';
 import { PageHeader, inputCls, btnPrimary, btnGhost } from '@/components/dashboard/Shell';
 
 type Lang = 'fr' | 'en';
-interface Conn { provider: string; keyHint: string | null; textModel: string | null; videoModel: string | null; textModels: string[]; videoModels: string[]; lastUsedAt: string | null }
+interface Conn { voices?: { id: string; name: string }[]; id: number; provider: string; label: string | null; baseUrl: string | null; keyHint: string | null; isDefault: boolean; textModel: string | null; videoModel: string | null; textModels: string[]; videoModels: string[]; lastUsedAt: string | null; lastError: string | null; failedAt: string | null }
 interface Token { id: number; name: string; prefix: string; createdAt: string; lastUsedAt: string | null }
 
 const ORIGIN = typeof window !== 'undefined' ? window.location.origin : 'https://synthia.ikelyane.com';
@@ -24,8 +24,11 @@ const VIDEO_AI = [
   { id: 'kling', name: 'Kling AI', by: 'Kuaishou', color: 'from-lime-500 to-emerald-600', keyUrl: 'https://kling.ai/dev/api-key', ph: '' },
   { id: 'replicate', name: 'Replicate', by: 'Veo, Kling, Hailuo, Luma, Wan, Seedance…', color: 'from-neutral-800 to-neutral-600', keyUrl: 'https://replicate.com/account/api-tokens', ph: 'r8_…' },
 ];
+const VOICE_AI = [
+  { id: 'elevenlabs', name: 'ElevenLabs', by: 'vos voix + vos clones · your voices + clones', color: 'from-stone-800 to-amber-700', keyUrl: 'https://elevenlabs.io/app/settings/api-keys', ph: 'sk_…' },
+];
 const IMPORT_SOURCES = ['claude-code', 'higgsfield', 'kling', 'runway', 'luma', 'pika', 'capcut', 'canva', 'heygen', 'synthesia', 'invideo', 'phone', 'other'];
-const NAMES: Record<string, string> = Object.fromEntries([...TEXT_AI, ...VIDEO_AI].map((a) => [a.id, a.name]));
+const NAMES: Record<string, string> = Object.fromEntries([...TEXT_AI, ...VIDEO_AI, ...VOICE_AI].map((a) => [a.id, a.name]));
 
 function Copy({ text, lang }: { text: string; lang: Lang }) {
   const [done, setDone] = useState(false);
@@ -47,27 +50,88 @@ function Snippet({ title, code, lang }: { title: string; code: string; lang: Lan
   );
 }
 
-function AiCard({ a, conn, lang, onChange }: { a: typeof TEXT_AI[number]; conn?: Conn; lang: Lang; onChange: () => void }) {
+type AiDef = { id: string; name: string; by: string; color: string; keyUrl: string; ph: string };
+
+const errText = (code: string, fr: boolean): string => ({
+  invalid_key: fr ? 'Clé refusée par le fournisseur.' : 'Key rejected by the provider.',
+  too_many_keys: fr ? 'Maximum 10 clés pour ce fournisseur.' : 'Maximum 10 keys for this provider.',
+  label_required: fr ? 'Donnez un nom à cette IA.' : 'Give this AI a name.',
+  model_required: fr ? 'Cette API ne liste pas ses modèles : indiquez le nom du modèle.' : 'This API does not list its models: type the model name.',
+  invalid_url: fr ? 'Adresse invalide (ex. https://api.exemple.com/v1).' : 'Invalid address (e.g. https://api.example.com/v1).',
+  https_only: fr ? 'Seules les adresses https:// sont acceptées.' : 'Only https:// addresses are accepted.',
+  forbidden_host: fr ? 'Adresse non autorisée (réseau privé ou introuvable).' : 'Address not allowed (private network or not found).',
+  rate_limited: fr ? 'Trop d’essais, réessayez dans quelques minutes.' : 'Too many tries, retry in a few minutes.',
+} as Record<string, string>)[code] ?? (fr ? 'Fournisseur injoignable, réessayez.' : 'Provider unreachable, retry.');
+
+async function addKey(body: Record<string, string>): Promise<string> {
+  const r = await fetch('/api/integrations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (r.ok) return '';
+  const j = await r.json().catch(() => ({}));
+  return j.error ?? 'provider_unreachable';
+}
+
+/** One key of a provider: name, default flag, models, last error, actions. */
+function KeyRow({ c, name, lang, onChange, showDefault }: { c: Conn; name: string; lang: Lang; onChange: () => void; showDefault: boolean }) {
+  const fr = lang === 'fr';
+  const patch = async (body: Record<string, unknown>) => {
+    await fetch('/api/integrations', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: c.id, ...body }) });
+    onChange();
+  };
+  const rename = () => {
+    const v = prompt(fr ? 'Nom de cette clé (ex. Perso, Client X, Équipe)' : 'Name of this key (e.g. Personal, Client X, Team)', c.label ?? '');
+    if (v !== null) void patch({ label: v });
+  };
+  const remove = async () => {
+    if (!confirm(fr ? `Retirer la clé ${name} ···${c.keyHint} de Synthia ?` : `Remove the ${name} key ···${c.keyHint} from Synthia?`)) return;
+    await fetch(`/api/integrations?id=${c.id}`, { method: 'DELETE' }); onChange();
+  };
+  const recentFail = c.failedAt && (!c.lastUsedAt || c.failedAt > c.lastUsedAt);
+  return (
+    <div className={`rounded-2xl border ${c.isDefault && showDefault ? 'border-violet-500/40 bg-violet-500/5' : 'border-[#2A2A45] bg-black/20'} p-3 space-y-2`}>
+      <div className="flex items-center gap-2 text-xs">
+        <span className="text-white font-semibold truncate">{c.label || (fr ? 'Clé' : 'Key')}</span>
+        <span className="text-slate-500">···{c.keyHint}</span>
+        {c.isDefault && showDefault && <span className="ml-auto text-[10px] px-2 py-0.5 rounded-full bg-violet-500/20 text-violet-200">{fr ? 'Par défaut' : 'Default'}</span>}
+        {!(c.isDefault && showDefault) && <span className={`ml-auto text-[11px] ${recentFail ? 'text-amber-300' : 'text-green-400'}`}>●</span>}
+      </div>
+      {c.baseUrl && <div className="text-[11px] text-slate-500 truncate">{c.baseUrl}</div>}
+      {c.provider === 'elevenlabs' && <div className="text-[11px] text-slate-400">🎙️ {c.voices?.length ?? 0} {fr ? 'voix disponibles' : 'voices available'}</div>}
+      {c.textModels.length > 0 && (
+        <select aria-label={fr ? 'Modèle (texte)' : 'Model (text)'} value={c.textModel ?? ''} onChange={(e) => patch({ textModel: e.target.value })} className={`${inputCls} py-1.5 text-xs`}>
+          {c.textModels.map((m) => <option key={m} value={m}>{m}</option>)}
+        </select>
+      )}
+      {c.videoModels.length > 0 && (
+        <select aria-label={fr ? 'Modèle (vidéo)' : 'Model (video)'} value={c.videoModel ?? ''} onChange={(e) => patch({ videoModel: e.target.value })} className={`${inputCls} py-1.5 text-xs`}>
+          {c.videoModels.map((m) => <option key={m} value={m}>{m}</option>)}
+        </select>
+      )}
+      {recentFail && c.lastError && <p className="text-[11px] text-amber-300 break-words">⚠ {fr ? 'Dernière erreur' : 'Last error'} : {c.lastError}</p>}
+      <div className="flex flex-wrap gap-2 justify-end">
+        {showDefault && !c.isDefault && <button onClick={() => patch({ makeDefault: true })} className={btnGhost}>{fr ? 'Mettre par défaut' : 'Make default'}</button>}
+        <button onClick={rename} className={btnGhost}>{fr ? 'Renommer' : 'Rename'}</button>
+        <button onClick={remove} className={`${btnGhost} hover:border-red-500 hover:text-red-300`}>{fr ? 'Retirer' : 'Remove'}</button>
+      </div>
+    </div>
+  );
+}
+
+/** A provider with all its keys ("multi-API") and a form to add one more. */
+function AiCard({ a, conns, lang, onChange }: { a: AiDef; conns: Conn[]; lang: Lang; onChange: () => void }) {
   const fr = lang === 'fr';
   const [key, setKey] = useState('');
+  const [label, setLabel] = useState('');
+  const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const connect = async () => {
     setBusy(true); setErr('');
-    const r = await fetch('/api/integrations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: a.id, key }) });
-    const j = await r.json().catch(() => ({}));
+    const e = await addKey({ provider: a.id, key, label });
     setBusy(false);
-    if (!r.ok) { setErr(j.error === 'invalid_key' ? (fr ? 'Clé refusée par le fournisseur.' : 'Key rejected by the provider.') : (fr ? 'Fournisseur injoignable, réessayez.' : 'Provider unreachable, retry.')); return; }
-    setKey(''); onChange();
+    if (e) { setErr(errText(e, fr)); return; }
+    setKey(''); setLabel(''); setAdding(false); onChange();
   };
-  const patch = async (body: Record<string, string>) => {
-    await fetch('/api/integrations', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: a.id, ...body }) });
-    onChange();
-  };
-  const remove = async () => {
-    if (!confirm(fr ? `Retirer la clé ${a.name} de Synthia ?` : `Remove the ${a.name} key from Synthia?`)) return;
-    await fetch(`/api/integrations?provider=${a.id}`, { method: 'DELETE' }); onChange();
-  };
+  const showForm = conns.length === 0 || adding;
   return (
     <div className="rounded-3xl border border-[#2A2A45] bg-[#13132A] p-5 flex flex-col gap-3">
       <div className="flex items-center gap-3">
@@ -76,36 +140,57 @@ function AiCard({ a, conn, lang, onChange }: { a: typeof TEXT_AI[number]; conn?:
           <div className="text-white font-semibold">{a.name}</div>
           <div className="text-xs text-slate-400 truncate">{a.by}</div>
         </div>
-        {conn && <span className="text-[11px] text-green-400">● {fr ? 'Connecté' : 'Connected'} ···{conn.keyHint}</span>}
+        {conns.length > 0 && <span className="text-[11px] text-green-400">● {conns.length} {fr ? (conns.length > 1 ? 'clés' : 'clé') : (conns.length > 1 ? 'keys' : 'key')}</span>}
       </div>
-      {conn ? (
+      {conns.map((c) => <KeyRow key={c.id} c={c} name={a.name} lang={lang} onChange={onChange} showDefault={conns.length > 1} />)}
+      {conns.length > 1 && <p className="text-[11px] text-slate-500">{fr ? 'Si la clé par défaut est refusée, à court de crédit ou limitée, Synthia passe automatiquement à la suivante.' : 'If the default key is refused, out of credit or rate-limited, Synthia switches to the next one automatically.'}</p>}
+      {showForm ? (
         <div className="space-y-2">
-          {conn.textModels.length > 0 && (
-            <label className="block text-xs text-slate-400">{fr ? 'Modèle (texte)' : 'Model (text)'}
-              <select value={conn.textModel ?? ''} onChange={(e) => patch({ textModel: e.target.value })} className={`${inputCls} mt-1 py-2`}>
-                {conn.textModels.map((m) => <option key={m} value={m}>{m}</option>)}
-              </select>
-            </label>
-          )}
-          {conn.videoModels.length > 0 && (
-            <label className="block text-xs text-slate-400">{fr ? 'Modèle (vidéo)' : 'Model (video)'}
-              <select value={conn.videoModel ?? ''} onChange={(e) => patch({ videoModel: e.target.value })} className={`${inputCls} mt-1 py-2`}>
-                {conn.videoModels.map((m) => <option key={m} value={m}>{m}</option>)}
-              </select>
-            </label>
-          )}
-          <div className="flex justify-end"><button onClick={remove} className={`${btnGhost} hover:border-red-500 hover:text-red-300`}>{fr ? 'Retirer' : 'Remove'}</button></div>
-        </div>
-      ) : (
-        <div className="space-y-2">
+          {conns.length > 0 && <input value={label} onChange={(e) => setLabel(e.target.value)} maxLength={60} placeholder={fr ? 'Nom de la clé (ex. Client X)' : 'Key name (e.g. Client X)'} className={`${inputCls} py-2`} />}
           <div className="flex gap-2">
             <input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder={a.ph || (fr ? 'Clé API' : 'API key')} className={`${inputCls} py-2`} />
-            <button disabled={busy || key.trim().length < 16} onClick={connect} className={`${btnPrimary} py-2 shrink-0`}>{busy ? '…' : fr ? 'Connecter' : 'Connect'}</button>
+            <button disabled={busy || key.trim().length < 16} onClick={connect} className={`${btnPrimary} py-2 shrink-0`}>{busy ? '…' : conns.length ? (fr ? 'Ajouter' : 'Add') : fr ? 'Connecter' : 'Connect'}</button>
           </div>
           {err && <p className="text-xs text-amber-300">{err}</p>}
-          <a href={a.keyUrl} target="_blank" rel="noreferrer" className="text-[11px] text-violet-400">{fr ? 'Obtenir une clé →' : 'Get a key →'}</a>
+          <div className="flex justify-between">
+            <a href={a.keyUrl} target="_blank" rel="noreferrer" className="text-[11px] text-violet-400">{fr ? 'Obtenir une clé →' : 'Get a key →'}</a>
+            {conns.length > 0 && <button onClick={() => { setAdding(false); setErr(''); }} className="text-[11px] text-slate-400">{fr ? 'Annuler' : 'Cancel'}</button>}
+          </div>
         </div>
+      ) : (
+        <button onClick={() => setAdding(true)} className={`${btnGhost} self-start`}>+ {fr ? 'Ajouter une autre clé' : 'Add another key'}</button>
       )}
+    </div>
+  );
+}
+
+/** Any other AI with an OpenAI-compatible API (Agnes, Together, Fireworks, self-hosted…). */
+function CustomAiForm({ lang, onChange }: { lang: Lang; onChange: () => void }) {
+  const fr = lang === 'fr';
+  const [f, setF] = useState({ label: '', baseUrl: '', key: '', model: '' });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const add = async () => {
+    setBusy(true); setErr('');
+    const e = await addKey({ provider: 'custom', ...f });
+    setBusy(false);
+    if (e) { setErr(errText(e, fr)); return; }
+    setF({ label: '', baseUrl: '', key: '', model: '' }); onChange();
+  };
+  return (
+    <div className="rounded-3xl border border-dashed border-violet-500/40 bg-[#13132A] p-5 space-y-3">
+      <div className="text-white font-semibold">+ {fr ? 'Ajouter une autre IA (API compatible OpenAI)' : 'Add another AI (OpenAI-compatible API)'}</div>
+      <p className="text-xs text-slate-400">{fr ? 'Agnes, Together, Fireworks, Perplexity, Qwen, Moonshot, un modèle hébergé chez vous… La documentation de l’IA indique son « base URL » (souvent terminé par /v1).' : 'Agnes, Together, Fireworks, Perplexity, Qwen, Moonshot, a self-hosted model… The AI’s docs give its “base URL” (often ending in /v1).'}</p>
+      <div className="grid sm:grid-cols-2 gap-2">
+        <input value={f.label} onChange={(e) => setF({ ...f, label: e.target.value })} maxLength={60} placeholder={fr ? 'Nom (ex. Agnes)' : 'Name (e.g. Agnes)'} className={`${inputCls} py-2`} />
+        <input value={f.baseUrl} onChange={(e) => setF({ ...f, baseUrl: e.target.value })} maxLength={255} placeholder="https://api.exemple.com/v1" className={`${inputCls} py-2`} />
+        <input type="password" autoComplete="off" value={f.key} onChange={(e) => setF({ ...f, key: e.target.value })} placeholder={fr ? 'Clé API' : 'API key'} className={`${inputCls} py-2`} />
+        <input value={f.model} onChange={(e) => setF({ ...f, model: e.target.value })} maxLength={120} placeholder={fr ? 'Modèle (facultatif si listé)' : 'Model (optional if listed)'} className={`${inputCls} py-2`} />
+      </div>
+      <div className="flex items-center gap-3">
+        <button disabled={busy || !f.label.trim() || !f.baseUrl.startsWith('https://') || f.key.trim().length < 8} onClick={add} className={`${btnPrimary} py-2`}>{busy ? '…' : fr ? 'Vérifier et ajouter' : 'Check and add'}</button>
+        {err && <span className="text-xs text-amber-300">{err}</span>}
+      </div>
     </div>
   );
 }
@@ -139,8 +224,9 @@ export default function IntegrationsPage() {
   const mcpUrl = `${ORIGIN}/api/mcp`;
 
   // ── AI video generation ──
-  const videoConns = conns.filter((c) => ['kling', 'gemini', 'replicate'].includes(c.provider) && (c.videoModel || c.provider === 'replicate'));
-  const [gen, setGen] = useState({ provider: '', prompt: '', aspect: '9:16', duration: 5, model: '' });
+  const videoKeys = conns.filter((c) => ['kling', 'gemini', 'replicate'].includes(c.provider) && (c.videoModel || c.provider === 'replicate'));
+  const videoConns = videoKeys.filter((c, i) => videoKeys.findIndex((x) => x.provider === c.provider) === i);
+  const [gen, setGen] = useState({ provider: '', prompt: '', aspect: '9:16', duration: 5, model: '', connectionId: '' });
   const [genState, setGenState] = useState<{ id?: string; status?: string; error?: string } | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   useEffect(() => () => { if (pollRef.current) clearInterval(pollRef.current); }, []);
@@ -157,7 +243,7 @@ export default function IntegrationsPage() {
   const generate = async () => {
     setGenState({ status: 'starting' });
     const r = await fetch('/api/ai/video', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...gen, provider: gen.provider || videoConns[0]?.provider, model: gen.model || undefined }) });
+      body: JSON.stringify({ ...gen, provider: gen.provider || videoConns[0]?.provider, model: gen.model || undefined, connectionId: gen.connectionId || undefined }) });
     const j = await r.json();
     if (!r.ok) { setGenState({ status: 'failed', error: j.message ?? j.error }); return; }
     setGenState({ id: j.id, status: 'rendering' }); follow(j.id, setGenState);
@@ -241,9 +327,18 @@ export default function IntegrationsPage() {
       {/* 2. Text AIs */}
       <section className={section}>
         <h2 className="text-lg font-bold text-white mb-1">✍️ {fr ? 'IA qui écrivent (vos propres clés)' : 'Writing AIs (your own keys)'}</h2>
-        <p className="text-sm text-slate-400 mb-4">{fr ? 'Choisissez ensuite l’IA dans le Viral Lab ou par MCP. Le fournisseur vous facture directement ; vos clés sont vérifiées puis chiffrées, jamais affichées.' : 'Then pick the AI in the Viral Lab or over MCP. The provider bills you directly; keys are checked, then encrypted and never shown.'}</p>
+        <p className="text-sm text-slate-400 mb-4">{fr ? 'Choisissez ensuite l’IA dans le Viral Lab ou par MCP. Ajoutez plusieurs clés par IA (perso, client, équipe…) : si l’une échoue, la suivante prend le relais. Le fournisseur vous facture directement ; vos clés sont vérifiées puis chiffrées, jamais affichées.' : 'Then pick the AI in the Viral Lab or over MCP. Add several keys per AI (personal, client, team…): if one fails, the next takes over. The provider bills you directly; keys are checked, then encrypted and never shown.'}</p>
         <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {TEXT_AI.map((a) => <AiCard key={a.id} a={a} conn={conns.find((c) => c.provider === a.id)} lang={lang} onChange={load} />)}
+          {TEXT_AI.map((a) => <AiCard key={a.id} a={a} conns={conns.filter((c) => c.provider === a.id)} lang={lang} onChange={load} />)}
+        </div>
+        <h3 className="text-sm font-semibold text-white mt-6 mb-3">🧩 {fr ? 'Autres IA' : 'Other AIs'}</h3>
+        <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {conns.filter((c) => c.provider === 'custom').map((c) => (
+            <div key={c.id} className="rounded-3xl border border-[#2A2A45] bg-[#13132A] p-5">
+              <KeyRow c={c} name={c.label ?? 'API'} lang={lang} onChange={load} showDefault={false} />
+            </div>
+          ))}
+          <div className="sm:col-span-2 lg:col-span-3"><CustomAiForm lang={lang} onChange={load} /></div>
         </div>
       </section>
 
@@ -252,7 +347,7 @@ export default function IntegrationsPage() {
         <h2 className="text-lg font-bold text-white mb-1">🎬 {fr ? 'IA qui créent des vidéos' : 'Video-generating AIs'}</h2>
         <p className="text-sm text-slate-400 mb-4">{fr ? 'Kling AI, Google Veo (avec votre clé Gemini) et, via Replicate, presque tous les modèles vidéo du marché.' : 'Kling AI, Google Veo (with your Gemini key) and, through Replicate, nearly every video model on the market.'}</p>
         <div className="grid sm:grid-cols-2 gap-4 mb-5">
-          {VIDEO_AI.map((a) => <AiCard key={a.id} a={a} conn={conns.find((c) => c.provider === a.id)} lang={lang} onChange={load} />)}
+          {VIDEO_AI.map((a) => <AiCard key={a.id} a={a} conns={conns.filter((c) => c.provider === a.id)} lang={lang} onChange={load} />)}
         </div>
         {videoConns.length > 0 ? (
           <div className="rounded-2xl border border-violet-500/30 bg-violet-500/5 p-4 space-y-3">
@@ -261,10 +356,18 @@ export default function IntegrationsPage() {
               placeholder={fr ? 'Ex : plan rapproché d’un café fumant au lever du soleil, caméra qui glisse lentement, style cinéma' : 'E.g. close-up of a steaming coffee at sunrise, slow dolly shot, cinematic'} />
             <div className="flex flex-wrap gap-3 items-end">
               <label className="text-xs text-slate-400">IA
-                <select value={gen.provider || videoConns[0].provider} onChange={(e) => setGen({ ...gen, provider: e.target.value })} className={`${inputCls} mt-1 py-2 w-40`}>
+                <select value={gen.provider || videoConns[0].provider} onChange={(e) => setGen({ ...gen, provider: e.target.value, connectionId: '' })} className={`${inputCls} mt-1 py-2 w-40`}>
                   {videoConns.map((c) => <option key={c.provider} value={c.provider}>{c.provider === 'gemini' ? 'Veo (Gemini)' : NAMES[c.provider]}</option>)}
                 </select>
               </label>
+              {videoKeys.filter((c) => c.provider === (gen.provider || videoConns[0].provider)).length > 1 && (
+                <label className="text-xs text-slate-400">{fr ? 'Clé' : 'Key'}
+                  <select value={gen.connectionId} onChange={(e) => setGen({ ...gen, connectionId: e.target.value })} className={`${inputCls} mt-1 py-2 w-44`}>
+                    <option value="">{fr ? 'Par défaut (+ secours auto)' : 'Default (+ auto fallback)'}</option>
+                    {videoKeys.filter((c) => c.provider === (gen.provider || videoConns[0].provider)).map((c) => <option key={c.id} value={c.id}>{c.label || `···${c.keyHint}`}</option>)}
+                  </select>
+                </label>
+              )}
               {(gen.provider || videoConns[0].provider) === 'replicate' && (
                 <label className="text-xs text-slate-400">{fr ? 'Modèle Replicate' : 'Replicate model'}
                   <input list="rep-models" value={gen.model} onChange={(e) => setGen({ ...gen, model: e.target.value })} placeholder="google/veo-3" className={`${inputCls} mt-1 py-2 w-56`} />
@@ -285,6 +388,19 @@ export default function IntegrationsPage() {
               {genState.status === 'ready' && <a href={`/${lang}/dashboard/library`} className="ml-2 text-violet-400">{fr ? 'Ouvrir la Bibliothèque →' : 'Open the Library →'}</a>}</p>}
           </div>
         ) : <p className="text-xs text-slate-500">{fr ? 'Connectez Kling, Gemini ou Replicate pour générer des vidéos ici.' : 'Connect Kling, Gemini or Replicate to generate videos here.'}</p>}
+      </section>
+
+      {/* 3 bis. Voice AIs */}
+      <section className={section}>
+        <h2 className="text-lg font-bold text-white mb-1">🎙️ {fr ? 'IA qui parlent (voix off)' : 'Voice AIs (voice-over)'}</h2>
+        <p className="text-sm text-slate-400 mb-4">{fr
+          ? 'Utilisées par la Voix off virale. ElevenLabs : toutes les voix de votre compte, y compris vos voix clonées. Vos clés ChatGPT (ci-dessus) donnent aussi les voix OpenAI. Plusieurs clés possibles : si l’une est refusée ou à court de crédit, la suivante prend le relais.'
+          : 'Used by the Viral voice-over. ElevenLabs: every voice of your account, including your cloned voices. Your ChatGPT keys (above) also give the OpenAI voices. Several keys allowed: if one is refused or out of credit, the next takes over.'}</p>
+        <div className="grid sm:grid-cols-2 gap-4">
+          {VOICE_AI.map((a) => <AiCard key={a.id} a={a} conns={conns.filter((c) => c.provider === a.id)} lang={lang} onChange={load} />)}
+          <a href={`/${lang}/dashboard/voiceover`} className="rounded-3xl border border-dashed border-violet-500/40 p-5 flex items-center justify-center text-violet-300 text-sm hover:bg-violet-500/5">
+            {fr ? '🎤 Créer une voix off virale →' : '🎤 Make a viral voice-over →'}</a>
+        </div>
       </section>
 
       {/* 4. Import */}

@@ -48,7 +48,8 @@ export async function qaVoice(projectId: string, voicePath: string, script: stri
   const l: ListenResult = await listenCheck(voicePath, script, lang, 1);
   steps.push({ step: 'pronunciation', ok: l.ok,
     summary: l.skipped ? 'écoute impossible : whisper.cpp absent du serveur'
-      : `${l.matched}/${l.total} mots entendus comme écrits (${(l.score * 100).toFixed(1)} %)`,
+      : `${l.matched}/${l.total} mots entendus comme écrits (${(l.score * 100).toFixed(1)} %)${l.ok ? ''
+        : ` — ${l.gaps.slice(0, 3).map((x) => `« ${x.expected} » entendu « ${x.heard || '…'} »`).join(', ')} : ajoutez la prononciation dans le Brand kit › lexique`}`,
     details: { gaps: l.gaps, heard: l.heardText.slice(0, 4000) } });
   const r = report(steps);
   if (!r.ok) { await hold(projectId, r); throw new QaError(steps.filter((s) => !s.ok).map((s) => s.summary).join(' | ')); }

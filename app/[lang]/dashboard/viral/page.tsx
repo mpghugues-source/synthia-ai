@@ -178,7 +178,7 @@ export default function ViralLabPage() {
   const [platform, setPlatform] = useState('TikTok');
   const [style, setStyle] = useState('punchier');
   const [engine, setEngine] = useState('synthia');
-  const [engines, setEngines] = useState<{ provider: string; textModel: string | null }[]>([]);
+  const [engines, setEngines] = useState<{ id: number; provider: string; label: string | null; isDefault: boolean; textModel: string | null }[]>([]);
   useEffect(() => {
     fetch('/api/integrations').then((r) => (r.ok ? r.json() : null))
       .then((j) => setEngines((j?.connections ?? []).filter((c: { textModel: string | null }) => c.textModel))).catch(() => {});
@@ -247,7 +247,13 @@ export default function ViralLabPage() {
             {lang === 'fr' ? 'IA qui écrit' : 'AI writer'}
             <select value={engine} onChange={(e) => setEngine(e.target.value)} className={`${inputCls} mt-1 py-2 w-52`}>
               <option value="synthia">Synthia (inclus)</option>
-              {engines.map((c) => <option key={c.provider} value={c.provider}>{ENGINE_NAMES[c.provider] ?? c.provider} · {c.textModel}</option>)}
+              {engines.map((c) => {
+                const several = engines.filter((x) => x.provider === c.provider).length > 1;
+                // custom AIs and extra keys are addressed by id ("openai:12"); a provider's default key by its name (with auto fallback)
+                const value = c.provider === 'custom' || (several && !c.isDefault) ? `${c.provider}:${c.id}` : c.provider;
+                const name = c.provider === 'custom' ? (c.label ?? 'API') : `${ENGINE_NAMES[c.provider] ?? c.provider}${several ? ` (${c.label || (c.isDefault ? (lang === 'fr' ? 'par défaut' : 'default') : `#${c.id}`)})` : ''}`;
+                return <option key={c.id} value={value}>{name} · {c.textModel}</option>;
+              })}
             </select>
             {!engines.length && <a href={`/${lang}/dashboard/integrations`} className="block mt-1 text-[11px] text-violet-400">{lang === 'fr' ? '+ Claude, ChatGPT, Gemini…' : '+ Claude, ChatGPT, Gemini…'}</a>}
           </label>

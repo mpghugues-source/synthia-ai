@@ -2,8 +2,9 @@ import type { SessionUser } from './session';
 import { APP_URL } from './social/accounts';
 import { VIDEO_PROVIDERS, TEXT_PROVIDERS } from './ai/providers';
 import {
-  AgentError, agentListVideos, agentGetVideo, agentAccounts, agentImportUrl, agentGenerate, agentPublish, agentWrite,
+  AgentError, agentListVideos, agentGetVideo, agentAccounts, agentImportUrl, agentGenerate, agentPublish, agentWrite, agentCameraEffect,
 } from './agent-api';
+import { CAMERA_EFFECTS } from './camera-effects';
 
 /**
  * Synthia MCP server (Model Context Protocol, "Streamable HTTP" transport, stateless JSON responses).
@@ -71,8 +72,21 @@ const TOOLS: Tool[] = [
       duration: { type: 'integer', minimum: 3, maximum: 30, default: 5, description: 'Seconds (each model rounds to what it supports)' },
       model: { type: 'string', description: 'Optional model (e.g. kling-4.0, or a Replicate slug like google/veo-3)' },
       title: { type: 'string' },
+      connectionId: { type: 'integer', description: 'Optional: which of the user\'s keys for this provider to try first (ids from get_connections); others take over if it fails' },
     }, required: ['provider', 'prompt'], additionalProperties: false },
     run: (u, a) => agentGenerate(u, a),
+  },
+  {
+    name: 'add_camera_effect', title: 'Add a camera move',
+    description: 'Create a new video from one of the user\'s ready videos with a cinematic camera move (zoom, pan, tilt, Ken Burns, crash zoom, handheld, beat pulse, vertigo). Rendered by Synthia, no AI key needed; max 60 s.',
+    inputSchema: { type: 'object', properties: {
+      videoId: { type: 'string' },
+      effect: { type: 'string', enum: CAMERA_EFFECTS },
+      aspect: { type: 'string', enum: ['9:16', '16:9', '1:1'], default: '9:16' },
+      strength: { type: 'number', minimum: 0.5, maximum: 2, default: 1 },
+      title: { type: 'string' },
+    }, required: ['videoId', 'effect'], additionalProperties: false },
+    run: (u, a) => agentCameraEffect(u, a),
   },
   {
     name: 'write_copy', title: 'Write hooks, titles, captions',
@@ -82,7 +96,8 @@ const TOOLS: Tool[] = [
       input: { type: 'string', description: 'Topic or script' },
       lang: { type: 'string', enum: ['fr', 'en', 'es', 'pt', 'sw', 'de', 'it', 'ar'], default: 'fr' },
       platform: { type: 'string' }, targetLang: { type: 'string' },
-      engine: { type: 'string', enum: ['synthia', ...TEXT_PROVIDERS], default: 'synthia', description: 'Which AI writes (the user\'s own key)' },
+      engine: { type: 'string', default: 'synthia', pattern: `^(synthia|(${TEXT_PROVIDERS.join('|')})(:\\d+)?)$`,
+        description: 'Which AI writes with the user\'s own key: "synthia", a provider ("openai", the default key) or a precise key "openai:12" / "custom:7" (ids from get_connections)' },
     }, required: ['tool', 'input'], additionalProperties: false },
     run: (u, a) => agentWrite(u, a),
   },
