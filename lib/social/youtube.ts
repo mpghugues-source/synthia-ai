@@ -52,8 +52,8 @@ export type YoutubePrivacy = 'public' | 'unlisted' | 'private';
 
 export async function youtubePublish(userId: number, p: {
   videoPath: string; title: string; description: string; hashtags: string[]; privacy: YoutubePrivacy;
-  vertical: boolean; durationSec: number | null; lang: string;
-}): Promise<{ success: boolean; postId?: string; url?: string; error?: string }> {
+  vertical: boolean; durationSec: number | null; lang: string; thumbnailPath?: string | null;
+}): Promise<{ success: boolean; postId?: string; url?: string; error?: string; warning?: string }> {
   const acc = await getAccount(userId, 'youtube');
   if (!acc) return { success: false, error: 'not_connected' };
   const auth = new google.auth.OAuth2(process.env.YOUTUBE_CLIENT_ID, process.env.YOUTUBE_CLIENT_SECRET, redirectUri('youtube'));
@@ -89,7 +89,18 @@ export async function youtubePublish(userId: number, p: {
       media: { body: fs.createReadStream(p.videoPath) },
     });
     const id = res.data.id ?? '';
-    return { success: true, postId: id, url: short ? `https://youtube.com/shorts/${id}` : `https://youtu.be/${id}` };
+    // Custom thumbnail from the publishing kit (best effort: the channel must be phone-verified; Shorts do not show it).
+    let warning: string | undefined;
+    if (p.thumbnailPath && id && !short) {
+      try {
+        await yt.thumbnails.set({ videoId: id, media: { mimeType: 'image/jpeg', body: fs.createReadStream(p.thumbnailPath) } });
+      } catch (e) {
+        const te = e as { response?: { data?: unknown }; message?: string };
+        console.warn('[youtube] thumbnail not set', te.response?.data ?? te.message);
+        warning = 'thumbnail_not_set';
+      }
+    }
+    return { success: true, postId: id, url: short ? `https://youtube.com/shorts/${id}` : `https://youtu.be/${id}`, ...(warning ? { warning } : {}) };
   } catch (e) {
     const err = e as { response?: { status?: number; data?: { error?: { message?: string; errors?: { reason?: string }[] } } }; message?: string };
     const reason = err.response?.data?.error?.errors?.[0]?.reason;

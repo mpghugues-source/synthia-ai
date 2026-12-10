@@ -3,6 +3,7 @@ import { APP_URL } from './social/accounts';
 import { VIDEO_PROVIDERS, TEXT_PROVIDERS } from './ai/providers';
 import {
   AgentError, agentListVideos, agentGetVideo, agentAccounts, agentImportUrl, agentGenerate, agentPublish, agentWrite, agentCameraEffect,
+  agentWriteScript, agentNarratedVideo, agentKit,
 } from './agent-api';
 import { CAMERA_EFFECTS } from './camera-effects';
 
@@ -16,7 +17,8 @@ export const MCP_PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11
 const SERVER = { name: 'synthia', title: 'Synthia AI', version: '1.0.0' };
 
 const INSTRUCTIONS = `Synthia is a video studio. With these tools you can: see the user's connected social networks and AI keys,
-list their videos, import a finished video (made by you, Remotion, Higgsfield, CapCut, Kling…) from a public https URL,
+list their videos, write a narrated script and turn it into a finished video (voice, subtitles, quality check),
+make thumbnails + titles + description for a ready video, import a finished video (made by you, Remotion, Higgsfield, CapCut, Kling…) from a public https URL,
 generate a new AI video with the user's own key (${VIDEO_PROVIDERS.join(', ')}), write hooks/titles/captions/hashtags,
 and publish or schedule a ready video on YouTube, TikTok, Instagram, Facebook and X.
 To upload a LOCAL file instead of a URL, run:
@@ -25,11 +27,13 @@ To upload a LOCAL file instead of a URL, run:
 before publishing. Always confirm with the user before publishing publicly.`;
 
 type Json = Record<string, unknown>;
-interface Tool { name: string; title: string; description: string; inputSchema: Json; annotations?: Json; run: (u: SessionUser, a: Json) => Promise<unknown> }
+/** `confirm`: the in-app assistant asks the creator before running it (spends quota, money on their own key, or posts). */
+export interface AgentTool { name: string; title: string; description: string; inputSchema: Json; annotations?: Json; confirm?: boolean; run: (u: SessionUser, a: Json) => Promise<unknown> }
+type Tool = AgentTool;
 
 const PLATFORM_ENUM = ['youtube', 'tiktok', 'instagram', 'facebook', 'twitter'];
 
-const TOOLS: Tool[] = [
+export const AGENT_TOOLS: Tool[] = [
   {
     name: 'get_connections', title: 'Connected accounts and AIs',
     description: 'Which social networks the user can publish to and which AI providers (with their own API keys) are connected.',
@@ -60,6 +64,7 @@ const TOOLS: Tool[] = [
       hashtags: { type: 'array', items: { type: 'string' } },
       source: { type: 'string', description: 'Tool that made it, e.g. claude-code, higgsfield, capcut' },
     }, required: ['url'], additionalProperties: false },
+    confirm: true,
     run: (u, a) => agentImportUrl(u, a),
   },
   {
@@ -74,6 +79,7 @@ const TOOLS: Tool[] = [
       title: { type: 'string' },
       connectionId: { type: 'integer', description: 'Optional: which of the user\'s keys for this provider to try first (ids from get_connections); others take over if it fails' },
     }, required: ['provider', 'prompt'], additionalProperties: false },
+    confirm: true,
     run: (u, a) => agentGenerate(u, a),
   },
   {
@@ -86,6 +92,7 @@ const TOOLS: Tool[] = [
       strength: { type: 'number', minimum: 0.5, maximum: 2, default: 1 },
       title: { type: 'string' },
     }, required: ['videoId', 'effect'], additionalProperties: false },
+    confirm: true,
     run: (u, a) => agentCameraEffect(u, a),
   },
   {
@@ -102,6 +109,40 @@ const TOOLS: Tool[] = [
     run: (u, a) => agentWrite(u, a),
   },
   {
+    name: 'write_script', title: 'Write a video script',
+    description: 'Write a short-form voice-over script (hook, value, call to action) with a title and hashtags, in the brand tone. Nothing is rendered.',
+    inputSchema: { type: 'object', properties: {
+      topic: { type: 'string', description: 'What the video is about' },
+      lang: { type: 'string', enum: ['fr', 'en', 'es', 'pt', 'sw', 'de', 'it', 'ar'], default: 'fr' },
+      duration: { type: 'integer', minimum: 15, maximum: 180, default: 45, description: 'Target length in seconds' },
+      platform: { type: 'string', default: 'TikTok' }, niche: { type: 'string' },
+    }, required: ['topic'], additionalProperties: false },
+    annotations: { readOnlyHint: true },
+    run: (u, a) => agentWriteScript(u, a),
+  },
+  {
+    name: 'create_narrated_video', title: 'Make a narrated video',
+    description: 'Turn a script into a finished video: spelling check, natural voice, 100 % pronunciation check, word-synced subtitles, images and render (counts in the monthly quota; a few minutes). The creator then approves it in the Library.',
+    inputSchema: { type: 'object', properties: {
+      script: { type: 'string', description: 'Exact text to narrate (no stage directions, no emojis)' },
+      title: { type: 'string' },
+      lang: { type: 'string', enum: ['fr', 'en', 'es', 'pt', 'sw', 'de', 'it', 'ar'], default: 'fr' },
+      format: { type: 'string', enum: ['9:16', '16:9', '1:1'], default: '9:16' },
+    }, required: ['script'], additionalProperties: false },
+    confirm: true,
+    run: (u, a) => agentNarratedVideo(u, a),
+  },
+  {
+    name: 'make_publishing_kit', title: 'Thumbnails, titles and description',
+    description: 'For a ready video: 3 title + thumbnail options (16:9 and 9:16 images rendered from the video), a YouTube description, hashtags and a short caption, all proofread.',
+    inputSchema: { type: 'object', properties: {
+      videoId: { type: 'string' },
+      lang: { type: 'string', enum: ['fr', 'en', 'es', 'pt', 'sw', 'de', 'it', 'ar'], default: 'fr' },
+      subject: { type: 'string', description: 'Optional: what the video is about, when it has no script' },
+    }, required: ['videoId'], additionalProperties: false },
+    run: (u, a) => agentKit(u, a),
+  },
+  {
     name: 'publish_video', title: 'Publish or schedule a video',
     description: 'Publish a ready video now, or at scheduledAt, on the user\'s connected networks. Ask the user before publishing publicly.',
     inputSchema: { type: 'object', properties: {
@@ -113,6 +154,7 @@ const TOOLS: Tool[] = [
       scheduledAt: { type: 'string', description: 'ISO date-time in the future to schedule instead of publishing now' },
     }, required: ['videoId', 'platforms'], additionalProperties: false },
     annotations: { destructiveHint: false, openWorldHint: true },
+    confirm: true,
     run: (u, a) => agentPublish(u, a),
   },
 ];
@@ -137,10 +179,10 @@ export async function handleRpc(user: SessionUser, m: RpcReq): Promise<Json | nu
     }
     case 'ping': return ok(m.id, {});
     case 'tools/list':
-      return ok(m.id, { tools: TOOLS.map(({ run: _run, ...t }) => t) });
+      return ok(m.id, { tools: AGENT_TOOLS.map(({ run: _run, confirm: _c, ...t }) => t) });
     case 'tools/call': {
       const name = String(m.params?.name ?? '');
-      const tool = TOOLS.find((t) => t.name === name);
+      const tool = AGENT_TOOLS.find((t) => t.name === name);
       if (!tool) return fail(m.id, -32602, `Unknown tool: ${name}`);
       const args = (m.params?.arguments && typeof m.params.arguments === 'object' ? m.params.arguments : {}) as Json;
       try {

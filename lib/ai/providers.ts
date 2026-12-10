@@ -39,7 +39,7 @@ export const TEXT_PROVIDERS: Provider[] = ['anthropic', 'openai', 'gemini', 'mis
 export const VIDEO_PROVIDERS: Provider[] = ['kling', 'gemini', 'replicate'];
 
 /** Providers speaking the OpenAI chat-completions protocol (models list at GET {base}/models). */
-const OAI_BASE: Partial<Record<Provider, string>> = {
+export const OAI_BASE: Partial<Record<Provider, string>> = {
   openai: 'https://api.openai.com/v1',
   mistral: 'https://api.mistral.ai/v1',
   deepseek: 'https://api.deepseek.com',
@@ -57,7 +57,7 @@ export const REPLICATE_VIDEO_MODELS = [
 export const isReplicateSlug = (s: string) => /^[a-z0-9][\w.-]{0,60}\/[\w.-]{1,80}$/i.test(s);
 
 const KLING = 'https://api-singapore.klingai.com';
-const GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
+export const GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
 export const KLING_MODELS = ['kling-4.0', 'kling-2.5-turbo'];
 
 export interface Connection {

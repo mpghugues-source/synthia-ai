@@ -15,11 +15,13 @@ export interface MeData {
 
 const NAV = [
   { href: '', icon: '✨', fr: 'Studio', en: 'Studio' },
+  { href: '/assistant', icon: '💬', fr: 'Assistant IA', en: 'AI assistant' },
   { href: '/editor', icon: '🎬', fr: 'Montage', en: 'Video editor' },
   { href: '/voiceover', icon: '🎤', fr: 'Voix off virale', en: 'Viral voice-over' },
   { href: '/music', icon: '🎵', fr: 'Musique IA', en: 'AI music' },
   { href: '/motion', icon: '🎥', fr: 'Effets caméra', en: 'Camera moves' },
   { href: '/viral', icon: '🚀', fr: 'Viral Lab', en: 'Viral Lab' },
+  { href: '/kit', icon: '🖼️', fr: 'Miniatures & titres', en: 'Thumbnails & titles' },
   { href: '/library', icon: '🎞️', fr: 'Bibliothèque', en: 'Library' },
   { href: '/calendar', icon: '🗓️', fr: 'Calendrier', en: 'Calendar' },
   { href: '/accounts', icon: '🔗', fr: 'Comptes connectés', en: 'Connected accounts' },
@@ -56,7 +58,8 @@ function Recents({ lang, base }: { lang: Lang; base: string }) {
   useEffect(() => {
     const load = () => fetch('/api/drafts?limit=12').then((r) => (r.ok ? r.json() : null)).then((j) => setDrafts(j?.drafts ?? [])).catch(() => {});
     load();
-    setCurrent(new URLSearchParams(window.location.search).get('draft'));
+    const q = new URLSearchParams(window.location.search);
+    setCurrent(q.get('draft') ?? q.get('c'));
     window.addEventListener('synthia:drafts', load);
     return () => window.removeEventListener('synthia:drafts', load);
   }, []);
@@ -65,7 +68,7 @@ function Recents({ lang, base }: { lang: Lang; base: string }) {
     await fetch(`/api/drafts/${id}`, { method: 'DELETE' });
     setDrafts((d) => (d ?? []).filter((x) => x.id !== id));
   };
-  const icon: Record<string, string> = { ai: '✨', manual: '🎬', narration: '🎙️' };
+  const icon: Record<string, string> = { ai: '✨', manual: '🎬', narration: '🎙️', assistant: '💬' };
   return (
     <div className="mt-4 min-h-0 flex flex-col">
       <div className="flex items-center justify-between px-3 mb-1">
@@ -77,7 +80,7 @@ function Recents({ lang, base }: { lang: Lang; base: string }) {
           <p className="px-3 text-[11px] text-slate-600">{lang === 'fr' ? 'Vos projets apparaîtront ici et resteront disponibles.' : 'Your projects will appear here and stay available.'}</p>
         ) : drafts.map((d) => (
           <div key={d.id} className={`group flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs ${current === d.id ? 'bg-white/10 text-white' : 'text-slate-400 hover:bg-white/5 hover:text-white'}`}>
-            <a href={`${base}?draft=${d.id}`} className="flex-1 min-w-0 truncate" title={d.title ?? ''}>
+            <a href={d.mode === 'assistant' ? `${base}/assistant?c=${d.id}` : `${base}?draft=${d.id}`} className="flex-1 min-w-0 truncate" title={d.title ?? ''}>
               {icon[d.mode] ?? '✨'} {d.title || (lang === 'fr' ? 'Sans titre' : 'Untitled')}
             </a>
             <button onClick={() => remove(d.id)} className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-red-300" aria-label="delete">×</button>

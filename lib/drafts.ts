@@ -37,7 +37,7 @@ export async function saveDraft(userId: number, d: { id?: unknown; title?: unkno
   const projectId = typeof d.projectId === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(d.projectId) ? d.projectId : null;
   if (isDraftId(d.id)) {
     const [res] = await pool.query<ResultSetHeader>(
-      'UPDATE studio_drafts SET title = ?, mode = ?, state_json = ?, project_id = COALESCE(?, project_id) WHERE id = ? AND user_id = ?',
+      "UPDATE studio_drafts SET title = ?, mode = ?, state_json = ?, project_id = COALESCE(?, project_id) WHERE id = ? AND user_id = ? AND mode <> 'assistant'",
       [clean(d.title), modeOf(d.mode), json, projectId, d.id, userId]);
     if (res.affectedRows > 0) return d.id;
     const [own] = await pool.query<Row[]>('SELECT id FROM studio_drafts WHERE id = ? AND user_id = ?', [d.id, userId]);

@@ -14,7 +14,7 @@ const T = {
     title: 'Bibliothèque', sub: 'Toutes vos vidéos, prêtes à télécharger, republier ou décliner pour chaque réseau.',
     new: '+ Nouvelle vidéo', search: 'Rechercher un titre…', all: 'Toutes', ready: 'Prêtes', rendering: 'En cours',
     failed: 'Échecs', scheduled: 'Programmées', empty: 'Aucune vidéo pour l’instant.', emptyCta: 'Créer ma première vidéo',
-    download: 'Télécharger', captions: 'Textes réseaux', schedule: 'Programmer', del: 'Supprimer',
+    download: 'Télécharger', captions: 'Textes réseaux', kit: 'Miniatures & titres', schedule: 'Programmer', del: 'Supprimer',
     confirmDel: 'Supprimer définitivement cette vidéo et ses fichiers ?', untitled: 'Sans titre',
     mode: { ai: 'IA', manual: 'Manuel', narration: 'Narration', import: 'Import', generated: 'IA vidéo', voiceover: 'Voix off', montage: 'Montage' }, retry: 'Réessayer dans le Studio',
     st: { draft: 'Brouillon', rendering: 'Montage…', ready: 'Prête', failed: 'Échec' },
@@ -24,7 +24,7 @@ const T = {
     title: 'Library', sub: 'All your videos, ready to download, republish or repurpose for every network.',
     new: '+ New video', search: 'Search a title…', all: 'All', ready: 'Ready', rendering: 'Rendering',
     failed: 'Failed', scheduled: 'Scheduled', empty: 'No videos yet.', emptyCta: 'Create my first video',
-    download: 'Download', captions: 'Social copy', schedule: 'Schedule', del: 'Delete',
+    download: 'Download', captions: 'Social copy', kit: 'Thumbnails & titles', schedule: 'Schedule', del: 'Delete',
     confirmDel: 'Permanently delete this video and its files?', untitled: 'Untitled',
     mode: { ai: 'AI', manual: 'Manual', narration: 'Narration', import: 'Import', generated: 'AI video', voiceover: 'Voice-over', montage: 'Edit' }, retry: 'Retry in Studio',
     st: { draft: 'Draft', rendering: 'Rendering…', ready: 'Ready', failed: 'Failed' },
@@ -180,6 +180,9 @@ export default function LibraryPage() {
               <div className="mt-auto pt-3 flex flex-wrap gap-1.5">
                 {p.status === 'ready' && p.outputFile && (
                   <a href={`/api/media/stream/${p.outputFile}?download=1`} className={btnGhost} title={t.download}>⬇</a>
+                )}
+                {p.status === 'ready' && (
+                  <a href={`/${lang}/dashboard/kit?project=${p.id}`} className={btnGhost} title={t.kit}>🖼️</a>
                 )}
                 {p.script && (
                   <a href={`/${lang}/dashboard/viral?tool=captions&project=${p.id}`} className={btnGhost} title={t.captions}>✍️</a>

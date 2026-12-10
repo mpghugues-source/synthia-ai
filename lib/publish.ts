@@ -9,6 +9,7 @@ import { instagramPublish } from './social/instagram';
 import { facebookPublish } from './social/facebook';
 import { xPublish } from './social/x';
 import { CONNECTABLE } from './social/accounts';
+import { readKit, appliedYoutubeThumb } from './packaging';
 
 export type SocialPlatform = 'youtube' | 'tiktok' | 'instagram' | 'facebook' | 'twitter';
 const ALL: SocialPlatform[] = ['youtube', 'tiktok', 'instagram', 'facebook', 'twitter'];
@@ -68,7 +69,11 @@ export async function publishProject(project: Project, platforms: SocialPlatform
 
   await updateProject(project.id, { publishStatus: 'publishing' });
   const tags = project.hashtags.map((h) => (h.startsWith('#') ? h : `#${h}`));
-  const description = options.caption ?? project.script ?? '';
+  // An applied publishing kit brings a real description and caption instead of the raw voice-over script.
+  const kit = readKit(project.id);
+  const applied = kit && kit.chosen !== null ? kit : null;
+  const description = options.caption ?? (applied?.description || project.script || '');
+  const shortCaption = options.caption ?? (applied?.caption || undefined);
   const lang = (await getBrandKit(project.userId).catch(() => null))?.defaultLang ?? 'fr';
   const results: PublishResult[] = [];
   for (const platform of platforms) {
@@ -77,10 +82,10 @@ export async function publishProject(project: Project, platforms: SocialPlatform
       r = await youtubePublish(project.userId, {
         videoPath, title: project.title ?? 'Synthia', description, hashtags: tags,
         privacy: options.youtube?.privacy ?? 'public', vertical: project.resolution === '1080x1920',
-        durationSec: project.duration, lang,
+        durationSec: project.duration, lang, thumbnailPath: appliedYoutubeThumb(project.id),
       });
     } else if (platform === 'tiktok') {
-      const caption = (options.caption ?? `${project.title ?? ''} ${tags.slice(0, 6).join(' ')}`).trim();
+      const caption = (shortCaption ? `${shortCaption} ${tags.slice(0, 6).join(' ')}` : `${project.title ?? ''} ${tags.slice(0, 6).join(' ')}`).trim().slice(0, 2200);
       r = await tiktokPublish(project.userId, { videoPath, caption, options: options.tiktok ?? { mode: 'draft' } });
     } else if (platform === 'instagram') {
       const caption = (options.caption ?? `${project.title ?? ''}\n\n${description}`).trim();
@@ -89,7 +94,7 @@ export async function publishProject(project: Project, platforms: SocialPlatform
       r = await facebookPublish(project.userId, { projectId: project.id, title: project.title ?? 'Synthia',
         description: `${description}\n\n${tags.join(' ')}`.trim() });
     } else {
-      const base = (options.caption ?? project.title ?? '').trim();
+      const base = (shortCaption ?? project.title ?? '').trim();
       const tagStr = tags.slice(0, 3).join(' ');
       const text = base.length + tagStr.length + 1 <= 280 ? `${base} ${tagStr}`.trim() : base.slice(0, 279);
       r = await xPublish(project.userId, { videoPath, text });

@@ -4,6 +4,7 @@ import fs from 'fs';
 import { currentUser, unauthorized, notFound } from '@/lib/session';
 import { OUTPUT_DIR } from '@/lib/paths';
 import { getProject } from '@/lib/projects';
+import { KIT_FILE_RE } from '@/lib/packaging';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -18,7 +19,9 @@ const MIME: Record<string, string> = {
 /** Streams a media file to the user who owns the project it belongs to (Range supported). */
 export async function GET(req: NextRequest, { params }: { params: Promise<{ filename: string }> }) {
   const { filename } = await params;
-  const m = FILE_RE.exec(filename);
+  // kit_<id>_h1.jpg … kit_<id>_v3.jpg: thumbnails of the publishing kit
+  const k = KIT_FILE_RE.exec(filename);
+  const m = k ? ([filename, 'kit', k[1], undefined, 'jpg'] as const) : FILE_RE.exec(filename);
   if (!m) return new NextResponse('Forbidden', { status: 403 });
 
   const user = await currentUser();
@@ -34,7 +37,8 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ file
   const common = {
     'Content-Type': contentType,
     'Accept-Ranges': 'bytes',
-    'Cache-Control': 'private, max-age=3600',
+    // kit thumbnails are re-rendered in place after an edit: never serve a stale one
+    'Cache-Control': k ? 'private, no-cache' : 'private, max-age=3600',
     'Content-Disposition': `${download ? 'attachment' : 'inline'}; filename="${filename}"`,
   };
 

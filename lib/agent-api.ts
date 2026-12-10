@@ -5,7 +5,9 @@ import { importFromUrl } from './media-import';
 import { startGeneration } from './ai/video-jobs';
 import { CAMERA_EFFECTS, startCameraEffect, ownReadyVideo, type CameraEffect } from './camera-effects';
 import { listConnections, textEngineFor, VIDEO_PROVIDERS, PROVIDERS, type Provider } from './ai/providers';
-import { viralTool, withTextEngine, LANG_NAMES, type ViralTool } from './groq';
+import { viralTool, generateScriptGroq, withTextEngine, LANG_NAMES, type ViralTool } from './groq';
+import { startNarration } from './narration-pipeline';
+import { generateKit } from './kit';
 import { APP_URL } from './social/accounts';
 import { rateLimit } from './rate-limit';
 
@@ -149,4 +151,56 @@ export async function agentWrite(u: SessionUser, a: { tool?: unknown; input?: un
     targetLang: typeof a.targetLang === 'string' && LANG_NAMES[a.targetLang] ? a.targetLang : undefined,
     tone: brand?.tone ?? undefined,
   }));
+}
+
+/** Write a narrated script (voice-over text, title, hashtags) on a topic, without rendering anything. */
+export async function agentWriteScript(u: SessionUser, a: { topic?: unknown; lang?: unknown; duration?: unknown; platform?: unknown; niche?: unknown; engine?: unknown }) {
+  if (!rateLimit(`viral:${u.id}`, 40, 10 * 60_000)) throw new AgentError('rate_limited', 'Too many requests', 429);
+  if (typeof a.topic !== 'string' || a.topic.trim().length < 3) throw new AgentError('bad_request', 'topic is required');
+  const lang = typeof a.lang === 'string' && LANG_NAMES[a.lang] ? a.lang : 'fr';
+  let engine;
+  try { engine = await textEngineFor(u.id, a.engine); } catch { throw new AgentError('not_connected', `Text engine ${String(a.engine)} is not connected`, 409); }
+  const brand = await getBrandKit(u.id).catch(() => null);
+  return withTextEngine(engine, () => generateScriptGroq({
+    topic: a.topic as string, niche: typeof a.niche === 'string' ? a.niche.slice(0, 80) : 'general',
+    duration: Math.min(180, Math.max(15, Number(a.duration) || 45)),
+    platform: typeof a.platform === 'string' ? a.platform.slice(0, 40) : 'TikTok', lang, tone: brand?.tone ?? undefined,
+  }));
+}
+
+/**
+ * Make a complete narrated video from a script: grammar check, voice, 100 % pronunciation check, word-synced
+ * subtitles, images, render (counts in the monthly quota). The creator still approves it before any publication.
+ */
+export async function agentNarratedVideo(u: SessionUser, a: { script?: unknown; title?: unknown; lang?: unknown; format?: unknown }) {
+  if (!rateLimit(`gen-narr:${u.id}`, 6, 10 * 60_000)) throw new AgentError('rate_limited', 'Too many videos at once, retry in a few minutes', 429);
+  if (typeof a.script !== 'string' || a.script.trim().split(/\s+/).length < 8) throw new AgentError('bad_request', 'script (the text to narrate, 8 words or more) is required');
+  if (a.script.length > 20_000) throw new AgentError('bad_request', 'script is too long (20 000 characters max)');
+  if (!(await hasQuota(u.id))) throw new AgentError('quota_exceeded', `Monthly video quota reached (${APP_URL}/fr/dashboard/account)`, 402);
+  const lang = typeof a.lang === 'string' && LANG_NAMES[a.lang] ? a.lang : 'fr';
+  const resolution = a.format === '16:9' ? '1920x1080' : a.format === '1:1' ? '1080x1080' : '1080x1920';
+  const id = await startNarration(u.id, { text: a.script, title: typeof a.title === 'string' ? a.title.slice(0, 120) : null, lang, resolution });
+  return { id, status: 'rendering', note: 'Quality check, voice, subtitles and render run in the background (a few minutes); poll get_video. The creator must then watch and approve it in the Library.' };
+}
+
+/** Titles + thumbnails + description + hashtags for a ready video (the creator picks one in the Kit page). */
+export async function agentKit(u: SessionUser, a: { videoId?: unknown; lang?: unknown; engine?: unknown; subject?: unknown }) {
+  if (!rateLimit(`kit:${u.id}`, 20, 60 * 60_000)) throw new AgentError('rate_limited', 'Too many requests, retry later', 429);
+  const p = typeof a.videoId === 'string' ? await getProject(a.videoId, u.id) : null;
+  if (!p) throw new AgentError('not_found', 'Video not found', 404);
+  if (p.status !== 'ready' || !p.outputFile) throw new AgentError('not_ready', `Video is ${p.status}, wait until it is ready`, 409);
+  try {
+    const kit = await generateKit(u.id, p, { lang: a.lang, engine: a.engine, subject: a.subject });
+    return {
+      videoId: p.id, titles: kit.packages.map((x, i) => ({ option: i + 1, title: x.title, thumbnailText: x.thumbnail })),
+      description: kit.description, hashtags: kit.hashtags, caption: kit.caption,
+      reviewAt: `${APP_URL}/fr/dashboard/kit?project=${p.id}`,
+      note: 'Three thumbnails per format were rendered; the creator picks one (button "Use") in the Kit page.',
+    };
+  } catch (e) {
+    const m = (e as Error).message;
+    if (m === 'subject_required') throw new AgentError(m, 'This video has no title or script: give a subject');
+    if (m === 'not_connected') throw new AgentError(m, `Text engine ${String(a.engine)} is not connected`, 409);
+    throw new AgentError('failed', 'Kit generation failed, retry', 503);
+  }
 }
